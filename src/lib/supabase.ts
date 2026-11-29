@@ -79,6 +79,7 @@ export const supabase: SupabaseClient | null = initialEnvConfig
   : null;
 
 let cachedClient: SupabaseClient | null = supabase;
+let cachedConfig: SupabaseConfig | null = initialEnvConfig;
 let cachedConfigKey = initialEnvConfig
   ? `${initialEnvConfig.url}::${initialEnvConfig.anonKey}`
   : '';
@@ -107,14 +108,23 @@ async function fetchRuntimeConfig(): Promise<SupabaseConfig | null> {
   }
 }
 
-export async function getOptionalSupabaseClient(): Promise<SupabaseClient | null> {
-  if (cachedClient) return cachedClient;
+async function resolveActiveSupabaseConfig(): Promise<SupabaseConfig | null> {
+  if (cachedConfig) return cachedConfig;
 
   const envConfig = getEnvConfig();
   const config =
     envConfig || (!runtimeConfigChecked ? await fetchRuntimeConfig() : null);
   runtimeConfigChecked = true;
 
+  if (!config) return null;
+  cachedConfig = config;
+  return config;
+}
+
+export async function getOptionalSupabaseClient(): Promise<SupabaseClient | null> {
+  if (cachedClient) return cachedClient;
+
+  const config = await resolveActiveSupabaseConfig();
   if (!config) return null;
 
   const key = `${config.url}::${config.anonKey}`;
@@ -141,6 +151,17 @@ export async function getSupabaseClient(): Promise<SupabaseClient> {
   return client;
 }
 
+function buildEphemeralSupabaseClient(config: SupabaseConfig): SupabaseClient {
+  return createClient(config.url, config.anonKey, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+      detectSessionInUrl: false,
+      storageKey: 'shift-ephemeral-credential-check',
+    },
+  });
+}
+
 export function getAuthRedirectUrl(): string {
   const windowOrigin =
     typeof window !== 'undefined' && window.location?.origin
@@ -154,14 +175,65 @@ export function getAuthRedirectUrl(): string {
   });
 }
 
+/**
+ * Validates email + password strictly server-side via Supabase Auth using a
+ * non-persisting ephemeral client so the user is NOT logged into the app
+ * until the subsequent 6-digit OTP verification step succeeds.
+ */
+export async function verifySupabasePasswordCredentials(params: {
+  email: string;
+  password: string;
+}): Promise<SupabaseAuthUser> {
+  const { email } = parseEmailOtpTarget(params.email);
+  if (!params.password || params.password.length < 6) {
+    throw new Error('Please enter your password (at least 6 characters).');
+  }
+
+  const config = await resolveActiveSupabaseConfig();
+  if (!config) {
+    throw new Error(
+      'Supabase is not configured yet. Add VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY (or VITE_SUPABASE_ANON_KEY) to your environment variables and redeploy.'
+    );
+  }
+
+  const ephemeralClient = buildEphemeralSupabaseClient(config);
+  const { data, error } = await ephemeralClient.auth.signInWithPassword({
+    email,
+    password: params.password,
+  });
+
+  if (error || !data.session || !data.user) {
+    throw new Error(
+      formatSupabaseOtpError(
+        error || new Error('Invalid login credentials'),
+        'login'
+      )
+    );
+  }
+
+  const verifiedUser = extractUser(data.user, email);
+
+  try {
+    await ephemeralClient.auth.signOut({ scope: 'local' });
+  } catch {
+    // Ephemeral client has persistSession: false
+  }
+
+  return verifiedUser;
+}
+
 export async function sendSupabaseEmailOtp(
-  rawEmail: string
+  rawEmail: string,
+  options?: { shouldCreateUser?: boolean }
 ): Promise<ParsedEmailTarget> {
   const target = parseEmailOtpTarget(rawEmail);
   const client = await getSupabaseClient();
 
   const { error } = await client.auth.signInWithOtp({
     email: target.email,
+    options: {
+      shouldCreateUser: options?.shouldCreateUser ?? true,
+    },
   });
 
   if (error) {
@@ -220,7 +292,7 @@ export async function signInWithSupabasePassword(params: {
   });
 
   if (error) {
-    throw new Error(error.message || formatSupabaseOtpError(error, 'login'));
+    throw new Error(formatSupabaseOtpError(error, 'login'));
   }
 
   if (!data.session || !data.user) {
@@ -260,7 +332,7 @@ export async function signUpWithSupabasePassword(params: {
   });
 
   if (error) {
-    throw new Error(error.message || formatSupabaseOtpError(error, 'signup'));
+    throw new Error(formatSupabaseOtpError(error, 'signup'));
   }
 
   if (data.session && data.user) {
@@ -277,15 +349,27 @@ export async function signUpWithSupabasePassword(params: {
   };
 }
 
+/**
+ * Validates any cached Supabase session server-side via auth.getUser() so
+ * expired, revoked, or tampered localStorage tokens are rejected immediately.
+ */
 export async function getActiveSupabaseSession(): Promise<SupabaseAuthSessionResult | null> {
   const client = await getOptionalSupabaseClient();
   if (!client) return null;
   try {
-    const { data, error } = await client.auth.getSession();
-    if (error || !data.session || !data.session.user) return null;
+    const { data: sessionData, error: sessionError } =
+      await client.auth.getSession();
+    if (sessionError || !sessionData.session?.access_token) return null;
+
+    const { data: userData, error: userError } = await client.auth.getUser();
+    if (userError || !userData.user) {
+      await client.auth.signOut({ scope: 'local' }).catch(() => {});
+      return null;
+    }
+
     return {
-      accessToken: data.session.access_token,
-      user: extractUser(data.session.user),
+      accessToken: sessionData.session.access_token,
+      user: extractUser(userData.user),
     };
   } catch {
     return null;
@@ -293,18 +377,21 @@ export async function getActiveSupabaseSession(): Promise<SupabaseAuthSessionRes
 }
 
 export async function subscribeSupabaseAuthChanges(
-  onSession: (session: SupabaseAuthSessionResult | null) => void
+  onSession: (
+    event: string,
+    session: SupabaseAuthSessionResult | null
+  ) => void
 ): Promise<() => void> {
   const client = await getOptionalSupabaseClient();
   if (!client) return () => {};
-  const { data } = client.auth.onAuthStateChange((_event, session) => {
+  const { data } = client.auth.onAuthStateChange((event, session) => {
     if (session && session.user) {
-      onSession({
+      onSession(event, {
         accessToken: session.access_token,
         user: extractUser(session.user),
       });
     } else {
-      onSession(null);
+      onSession(event, null);
     }
   });
   return () => {
@@ -313,11 +400,15 @@ export async function subscribeSupabaseAuthChanges(
 }
 
 export async function signOutSupabase(): Promise<void> {
-  const client = cachedClient;
+  const client = await getOptionalSupabaseClient();
   if (!client) return;
   try {
     await client.auth.signOut();
   } catch {
-    // Ignore Supabase sign-out errors
+    try {
+      await client.auth.signOut({ scope: 'local' });
+    } catch {
+      // Ignore local cleanup errors
+    }
   }
 }

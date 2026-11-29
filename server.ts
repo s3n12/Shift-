@@ -61,6 +61,39 @@ app.use((_req, res, next) => {
   next();
 });
 
+app.use((req, res, next) => {
+  // Block cross-site state-changing requests authenticated solely by session cookies
+  const isMutation =
+    req.method === 'POST' ||
+    req.method === 'PATCH' ||
+    req.method === 'PUT' ||
+    req.method === 'DELETE';
+  const hasBearer = Boolean(req.headers.authorization?.startsWith('Bearer '));
+  const hasSessionCookie = Boolean(req.headers.cookie?.includes('shift_session='));
+  if (req.path.startsWith('/api/') && isMutation && hasSessionCookie && !hasBearer) {
+    const origin = req.headers.origin;
+    const expectedHost = (
+      (req.headers['x-forwarded-host'] as string | undefined) ||
+      req.headers.host ||
+      ''
+    )
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    if (origin && expectedHost) {
+      try {
+        const originHost = new URL(origin).host.toLowerCase();
+        if (originHost !== expectedHost) {
+          return res.status(403).json({ error: 'Forbidden: Invalid request origin.' });
+        }
+      } catch {
+        return res.status(403).json({ error: 'Forbidden: Invalid request origin.' });
+      }
+    }
+  }
+  return next();
+});
+
 // --- AUTH ROUTES (Direct Email/Password Sign In & Sign Up, Email OTP, and Google Sign-In) ---
 
 function setSessionCookie(req: express.Request, res: express.Response, token: string) {
@@ -70,6 +103,7 @@ function setSessionCookie(req: express.Request, res: express.Response, token: st
     httpOnly: true,
     secure: isHttps,
     sameSite: isHttps ? 'none' : 'lax',
+    ...(isHttps ? { partitioned: true } : {}),
     maxAge: 7 * 24 * 60 * 60 * 1000,
     path: '/',
   });
@@ -111,23 +145,13 @@ app.post('/api/auth/login', async (req, res) => {
     }
 
     const existing = await findUserByEmail(normalizedEmail);
-    if (!existing) {
-      return res.status(404).json({
-        error: 'No account found for this email. Switch to Sign Up to create one.',
-      });
-    }
-
-    if (!existing.passwordHash) {
-      const hint =
-        existing.authProvider === 'google'
-          ? 'This account was created with Google. Use Login with Google, Email OTP, or set a password in Sign Up.'
-          : 'No password is set for this email yet. Switch to Sign Up to set your password, or sign in with Email OTP.';
-      return res.status(400).json({ error: hint });
+    if (!existing || !existing.passwordHash) {
+      return res.status(401).json({ error: 'Invalid email or password.' });
     }
 
     const valid = verifyPassword(password, existing.passwordHash);
     if (!valid) {
-      return res.status(401).json({ error: 'Incorrect email or password.' });
+      return res.status(401).json({ error: 'Invalid email or password.' });
     }
 
     const token = signShiftToken({
@@ -354,6 +378,7 @@ app.post('/api/auth/logout', (req, res) => {
     httpOnly: true,
     secure: isHttps,
     sameSite: isHttps ? 'none' : 'lax',
+    ...(isHttps ? { partitioned: true } : {}),
     path: '/',
   });
   return res.json({ ok: true });

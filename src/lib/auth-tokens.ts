@@ -1,12 +1,7 @@
 import crypto from 'node:crypto';
-import firebaseConfig from '../../firebase-applet-config.json' with { type: 'json' };
 
 const SESSION_SECRET =
-  process.env.SHIFT_SESSION_SECRET ||
-  crypto
-    .createHash('sha256')
-    .update(`${firebaseConfig.projectId}:${firebaseConfig.appId}:shift-session`)
-    .digest('hex');
+  process.env.SHIFT_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 
 export interface SessionPayload {
   uid: string;

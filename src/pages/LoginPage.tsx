@@ -15,7 +15,6 @@ import {
   User,
 } from 'lucide-react';
 import { OtpCodeInput } from '../components/OtpCodeInput.tsx';
-import { api } from '../lib/api.ts';
 import {
   clearPhoneRecaptcha,
   sendFirebasePhoneOtp,
@@ -23,10 +22,10 @@ import {
 } from '../lib/firebase-phone-auth.ts';
 import { COUNTRY_DIAL_CODES } from '../lib/phone-utils.ts';
 import {
-  isSupabaseConfigured,
   sendSupabaseEmailOtp,
   signUpWithSupabasePassword,
   verifySupabaseEmailOtp,
+  verifySupabasePasswordCredentials,
 } from '../lib/supabase.ts';
 import { supabaseStore } from '../lib/supabase-store.ts';
 import { useAuth } from '../context/AuthContext.tsx';
@@ -50,6 +49,7 @@ export function LoginPage() {
   const [authMode, setAuthMode] = useState<AuthMode>('login');
   const [otpStep, setOtpStep] = useState<'email' | 'verify'>('email');
   const [otpVerifyType, setOtpVerifyType] = useState<'email' | 'signup'>('email');
+  const [loginPasswordVerified, setLoginPasswordVerified] = useState(false);
   const [loginOtpVisible, setLoginOtpVisible] = useState(false);
   const [loginOtpSent, setLoginOtpSent] = useState(false);
   const [loginOtpInput, setLoginOtpInput] = useState('');
@@ -95,6 +95,15 @@ export function LoginPage() {
     }
   };
 
+  const resetLoginOtpChallenge = () => {
+    setLoginPasswordVerified(false);
+    setLoginOtpVisible(false);
+    setLoginOtpSent(false);
+    setLoginOtpInput('');
+    setLoginOtpSentNotice(null);
+    setResendCooldown(0);
+  };
+
   const switchMode = (next: AuthMode) => {
     if (authMode === 'phone' && next !== 'phone') {
       clearPhoneRecaptcha();
@@ -103,19 +112,23 @@ export function LoginPage() {
     setAuthMode(next);
     setOtpStep('email');
     setOtpVerifyType('email');
-    setLoginOtpVisible(false);
-    setLoginOtpSent(false);
-    setLoginOtpInput('');
-    setLoginOtpSentNotice(null);
+    resetLoginOtpChallenge();
     setOtpInput('');
     setResentNotice(false);
-    setResendCooldown(0);
     setLocalError(null);
     clearAuthError();
   };
 
-  const requestLoginEmailOtp = async (targetEmail: string, isResend = false) => {
+  const requestLoginEmailOtp = async (
+    targetEmail: string,
+    isResend = false,
+    allowUnverifiedBypass = false
+  ) => {
     if (otpRequestLockRef.current || (isResend && resendCooldown > 0)) return;
+    if (!allowUnverifiedBypass && !loginPasswordVerified) {
+      setLocalError('Please verify your email and password first.');
+      return;
+    }
     const cleanEmail = targetEmail.trim();
     if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
       setLocalError('Please enter a valid registered email address.');
@@ -126,20 +139,22 @@ export function LoginPage() {
     setLocalError(null);
     clearAuthError();
     setResending(true);
-    setLoginOtpVisible(true);
 
     try {
-      const sent = await sendSupabaseEmailOtp(cleanEmail);
+      const sent = await sendSupabaseEmailOtp(cleanEmail, {
+        shouldCreateUser: false,
+      });
       setOtpVerifyType('email');
       setOtpEmail(sent.email);
       setMaskedTarget(sent.maskedEmail);
+      setLoginOtpVisible(true);
       setLoginOtpSent(true);
       setLoginOtpInput('');
       setResendCooldown(OTP_RESEND_COOLDOWN_SECONDS);
       setLoginOtpSentNotice(
         isResend
           ? `A new 6-digit OTP was sent to ${sent.maskedEmail}.`
-          : `6-digit OTP sent to ${sent.maskedEmail}. Enter it below to complete sign-in.`
+          : `Password verified. A 6-digit OTP was sent to ${sent.maskedEmail}. Enter it below to complete sign-in.`
       );
     } catch (err: unknown) {
       setLocalError(
@@ -163,14 +178,25 @@ export function LoginPage() {
         if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
           throw new Error('Please enter a valid registered email address.');
         }
+        if (!password || password.length < 6) {
+          throw new Error('Please enter your password (at least 6 characters).');
+        }
 
-        if (!loginOtpVisible) {
-          // Reveal the inline 6-digit OTP box directly below Email & Password when "Sign in to SHIFT" is clicked
+        if (!loginOtpVisible || !loginPasswordVerified) {
+          // Step 1: Validate email + password strictly server-side through Supabase Auth first.
+          // Wrong passwords, random passwords, and unregistered accounts are rejected immediately.
+          await verifySupabasePasswordCredentials({
+            email: cleanEmail,
+            password,
+          });
+
+          // Password verified server-side; now reveal the 6-digit OTP box and send OTP
+          setLoginPasswordVerified(true);
           setLoginOtpVisible(true);
           setLoginOtpInput('');
           setLoginOtpSentNotice(null);
           setBusy(false);
-          await requestLoginEmailOtp(cleanEmail, false);
+          await requestLoginEmailOtp(cleanEmail, false, true);
           return;
         }
 
@@ -179,7 +205,7 @@ export function LoginPage() {
           throw new Error('Please enter the 6-digit OTP sent to your email.');
         }
 
-        // Verify OTP strictly via Supabase Auth — never allow login with an invalid or expired code
+        // Step 2: Verify the 6-digit OTP strictly via Supabase Auth before starting the session
         const verified = await verifySupabaseEmailOtp({
           email: otpEmail || cleanEmail,
           token: cleanCode,
@@ -187,45 +213,35 @@ export function LoginPage() {
         });
         const synced = await supabaseStore.syncSupabaseUser(
           verified.user,
-          'supabase-otp'
+          'supabase-password-otp'
         );
-        completeEmailOtpLogin(synced.token, synced.user);
+        await completeEmailOtpLogin(synced.token, synced.user);
         redirectToDashboard();
         return;
       }
 
       if (authMode === 'signup') {
-        if (await isSupabaseConfigured()) {
-          const signupRes = await signUpWithSupabasePassword({
-            email: email.trim(),
-            password,
-            displayName: displayName.trim() || undefined,
-          });
-          if (signupRes.needsEmailConfirmation) {
-            setAuthMode('otp');
-            setOtpVerifyType('signup');
-            setOtpEmail(signupRes.target.email);
-            setMaskedTarget(signupRes.target.maskedEmail);
-            setOtpInput('');
-            setResentNotice(false);
-            setResendCooldown(OTP_RESEND_COOLDOWN_SECONDS);
-            setOtpStep('verify');
-            return;
-          }
-          const synced = await supabaseStore.syncSupabaseUser(
-            signupRes.user,
-            'supabase-password'
-          );
-          completeEmailOtpLogin(synced.token, synced.user);
-          redirectToDashboard();
-          return;
-        }
-        const res = await api.signup({
+        const signupRes = await signUpWithSupabasePassword({
           email: email.trim(),
           password,
           displayName: displayName.trim() || undefined,
         });
-        completeEmailOtpLogin(res.token, res.user);
+        if (signupRes.needsEmailConfirmation) {
+          setAuthMode('otp');
+          setOtpVerifyType('signup');
+          setOtpEmail(signupRes.target.email);
+          setMaskedTarget(signupRes.target.maskedEmail);
+          setOtpInput('');
+          setResentNotice(false);
+          setResendCooldown(OTP_RESEND_COOLDOWN_SECONDS);
+          setOtpStep('verify');
+          return;
+        }
+        const synced = await supabaseStore.syncSupabaseUser(
+          signupRes.user,
+          'supabase-password'
+        );
+        await completeEmailOtpLogin(synced.token, synced.user);
         redirectToDashboard();
         return;
       }
@@ -289,7 +305,7 @@ export function LoginPage() {
         verified.user,
         'supabase-otp'
       );
-      completeEmailOtpLogin(synced.token, synced.user);
+      await completeEmailOtpLogin(synced.token, synced.user);
       redirectToDashboard();
     } catch (err: unknown) {
       setLocalError(
@@ -517,12 +533,8 @@ export function LoginPage() {
                       value={email}
                       onChange={(e) => {
                         setEmail(e.target.value);
-                        if (authMode === 'login' && loginOtpVisible) {
-                          setLoginOtpVisible(false);
-                          setLoginOtpSent(false);
-                          setLoginOtpInput('');
-                          setLoginOtpSentNotice(null);
-                          setResendCooldown(0);
+                        if (authMode === 'login' && (loginOtpVisible || loginPasswordVerified)) {
+                          resetLoginOtpChallenge();
                         }
                       }}
                       placeholder="you@example.com"
@@ -554,7 +566,12 @@ export function LoginPage() {
                         authMode === 'signup' ? 'new-password' : 'current-password'
                       }
                       value={password}
-                      onChange={(e) => setPassword(e.target.value)}
+                      onChange={(e) => {
+                        setPassword(e.target.value);
+                        if (authMode === 'login' && (loginOtpVisible || loginPasswordVerified)) {
+                          resetLoginOtpChallenge();
+                        }
+                      }}
                       placeholder={
                         authMode === 'signup'
                           ? 'At least 6 characters'
@@ -578,7 +595,7 @@ export function LoginPage() {
                 </div>
               )}
 
-              {authMode === 'login' && loginOtpVisible && (
+              {authMode === 'login' && loginPasswordVerified && loginOtpVisible && (
                 <div className="p-4 rounded-2xl bg-white border border-[#D8E2DC] space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <label
@@ -653,7 +670,9 @@ export function LoginPage() {
                     ? authMode === 'login'
                       ? resending
                         ? 'Sending OTP...'
-                        : 'Verifying OTP...'
+                        : loginOtpVisible
+                          ? 'Verifying OTP...'
+                          : 'Verifying credentials...'
                       : authMode === 'signup'
                         ? 'Creating account...'
                         : authMode === 'phone'

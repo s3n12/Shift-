@@ -210,6 +210,18 @@ export function formatSupabaseOtpError(
   if (lower.includes('invalid api key') || lower.includes('invalid jwt')) {
     return 'Supabase rejected the API key. Check your VITE_SUPABASE_PUBLISHABLE_KEY or VITE_SUPABASE_ANON_KEY.';
   }
+  if (
+    lower.includes('invalid login credentials') ||
+    lower.includes('invalid_credentials')
+  ) {
+    return 'Invalid email or password.';
+  }
+  if (lower.includes('email not confirmed')) {
+    return 'Please confirm your email address before signing in.';
+  }
+  if (lower.includes('signups not allowed for otp')) {
+    return 'No registered account found for this email. Switch to Sign Up to create one.';
+  }
   if (lower.includes('email logins are disabled') || lower.includes('signups not allowed')) {
     return 'Email sign-in is disabled in your Supabase project. Enable Email authentication in Supabase Dashboard → Authentication → Providers.';
   }

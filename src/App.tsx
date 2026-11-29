@@ -110,6 +110,8 @@ function ShiftWorkspace() {
       setTasks([]);
       setHabits([]);
       setTrips([]);
+      setActivePage('dashboard');
+      setMode('work');
     }
   }, [user, loadAllData]);
 
