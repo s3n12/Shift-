@@ -55,6 +55,11 @@ if (fs.existsSync(localEnvPath)) {
 }
 const app = express();
 app.use(express.json({ limit: '1mb' }));
+app.use((_req, res, next) => {
+  // Allow Firebase Google Sign-In popups (signInWithPopup) to communicate back via window.opener
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+  next();
+});
 
 // --- AUTH ROUTES (Direct Email/Password Sign In & Sign Up, Email OTP, and Google Sign-In) ---
 

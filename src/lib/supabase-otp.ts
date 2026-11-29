@@ -98,10 +98,28 @@ export function isValidSupabaseUrl(rawUrl: string): boolean {
   }
 }
 
+function isServiceRoleJwt(key: string): boolean {
+  const parts = key.split('.');
+  if (parts.length !== 3) return false;
+  try {
+    const normalized = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
+    const decoded =
+      typeof atob === 'function'
+        ? atob(padded)
+        : Buffer.from(padded, 'base64').toString('utf8');
+    const payload = JSON.parse(decoded) as { role?: unknown };
+    return payload.role === 'service_role';
+  } catch {
+    return false;
+  }
+}
+
 export function isLikelySupabaseKey(key: string): boolean {
   const cleaned = cleanEnv(key);
   if (cleaned.length < 20) return false;
   if (/^sb_secret_/i.test(cleaned)) return false;
+  if (isServiceRoleJwt(cleaned)) return false;
   if (/^https?:\/\//i.test(cleaned) || /\s/.test(cleaned)) return false;
   if (/^(your|replace|placeholder|example|changeme|default)/i.test(cleaned)) {
     return false;

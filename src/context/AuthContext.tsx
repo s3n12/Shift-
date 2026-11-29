@@ -7,8 +7,15 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import {
+  getRedirectResult,
+  onAuthStateChanged,
+  signInWithPopup,
+  signOut,
+  type User,
+} from 'firebase/auth';
 import { auth, googleAuthProvider } from '../lib/firebase.ts';
+import { formatFirebaseGoogleError } from '../lib/firebase-auth-errors.ts';
 import { FIRESTORE_SESSION_TOKEN, firestoreStore } from '../lib/firestore-store.ts';
 import { api } from '../lib/api.ts';
 import {
@@ -40,16 +47,44 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [authError, setAuthError] = useState<string | null>(null);
   const tokenRef = useRef<string | null>(null);
   const isEmailSessionRef = useRef(false);
+  const syncInFlightRef = useRef<Map<string, Promise<void>>>(new Map());
+  const googleSignInLockRef = useRef(false);
 
   const syncFirebaseUser = useCallback(async (fbUser: User) => {
-    const res = await firestoreStore.syncGoogleUser(fbUser);
-    tokenRef.current = res.token;
-    isEmailSessionRef.current = false;
-    setUser(res.user);
+    const existingPromise = syncInFlightRef.current.get(fbUser.uid);
+    if (existingPromise) {
+      return existingPromise;
+    }
+
+    const syncTask = (async () => {
+      const res = await firestoreStore.syncFirebaseUser(fbUser);
+      tokenRef.current = res.token;
+      isEmailSessionRef.current = false;
+      setUser(res.user);
+    })().finally(() => {
+      syncInFlightRef.current.delete(fbUser.uid);
+    });
+
+    syncInFlightRef.current.set(fbUser.uid, syncTask);
+    return syncTask;
   }, []);
 
   useEffect(() => {
     let active = true;
+
+    // Resolve any pending OAuth redirect result cleanly without blocking initial load
+    void getRedirectResult(auth)
+      .then(async (redirectResult) => {
+        if (!active || !redirectResult?.user) return;
+        await syncFirebaseUser(redirectResult.user);
+        if (active) setAuthError(null);
+      })
+      .catch((err: unknown) => {
+        if (!active) return;
+        const host =
+          typeof window !== 'undefined' ? window.location.hostname : undefined;
+        setAuthError(formatFirebaseGoogleError(err, host));
+      });
 
     const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
       if (!active) return;
@@ -176,21 +211,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const loginWithGoogle = useCallback(async () => {
+    if (googleSignInLockRef.current) return;
+    googleSignInLockRef.current = true;
     setAuthError(null);
     try {
       const result = await signInWithPopup(auth, googleAuthProvider);
       await syncFirebaseUser(result.user);
     } catch (err: unknown) {
-      const errMsg = err instanceof Error ? err.message : '';
-      let message = 'Google sign-in failed. Please allow popups and try again.';
-      if (errMsg.includes('popup-closed-by-user')) {
-        message = 'Google sign-in popup was closed before completing.';
-      } else if (errMsg.includes('unauthorized-domain')) {
-        const host = typeof window !== 'undefined' ? window.location.hostname : '';
-        message = `Add "${host}" to Authorized Domains in Firebase Console (Authentication → Settings) to enable Google Sign-In on this domain.`;
-      }
-      setAuthError(message);
+      const host =
+        typeof window !== 'undefined' ? window.location.hostname : undefined;
+      setAuthError(formatFirebaseGoogleError(err, host));
       throw err;
+    } finally {
+      googleSignInLockRef.current = false;
     }
   }, [syncFirebaseUser]);
 

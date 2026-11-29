@@ -51,6 +51,16 @@ test('resolveSupabaseConfig reads publishable/anon/NEXT_PUBLIC keys and normaliz
     }),
     null
   );
+  // Base64url JWT with {"role":"service_role"} must also be rejected on client
+  const fakeServiceRoleJwt =
+    'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.signature';
+  assert.equal(
+    resolveSupabaseConfig({
+      VITE_SUPABASE_URL: 'https://abc.supabase.co',
+      VITE_SUPABASE_ANON_KEY: fakeServiceRoleJwt,
+    }),
+    null
+  );
   assert.equal(isValidSupabaseUrl('https://169.254.169.254'), false);
   assert.equal(isValidSupabaseUrl('https://abc.supabase.co'), true);
 });

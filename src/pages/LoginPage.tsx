@@ -3,15 +3,18 @@ import type { ConfirmationResult } from 'firebase/auth';
 import {
   ArrowLeft,
   ArrowRight,
+  CheckCircle2,
   Eye,
   EyeOff,
   KeyRound,
+  Loader2,
   Lock,
   Mail,
   Phone,
   ShieldCheck,
   User,
 } from 'lucide-react';
+import { OtpCodeInput } from '../components/OtpCodeInput.tsx';
 import { api } from '../lib/api.ts';
 import {
   clearPhoneRecaptcha,
@@ -32,7 +35,7 @@ import { MediaImage } from '../components/MediaImage.tsx';
 
 type AuthMode = 'login' | 'signup' | 'otp' | 'phone';
 
-const OTP_RESEND_COOLDOWN_SECONDS = 60;
+const OTP_RESEND_COOLDOWN_SECONDS = 30;
 const PHONE_RECAPTCHA_ID = 'shift-phone-recaptcha';
 
 export function LoginPage() {
@@ -48,6 +51,7 @@ export function LoginPage() {
   const [otpStep, setOtpStep] = useState<'email' | 'verify'>('email');
   const [otpVerifyType, setOtpVerifyType] = useState<'email' | 'signup'>('email');
   const [loginOtpVisible, setLoginOtpVisible] = useState(false);
+  const [loginOtpSent, setLoginOtpSent] = useState(false);
   const [loginOtpInput, setLoginOtpInput] = useState('');
   const [loginOtpSentNotice, setLoginOtpSentNotice] = useState<string | null>(null);
   const [email, setEmail] = useState('');
@@ -58,6 +62,7 @@ export function LoginPage() {
   const [phoneInput, setPhoneInput] = useState('');
   const [phoneE164, setPhoneE164] = useState('');
   const phoneConfirmationRef = useRef<ConfirmationResult | null>(null);
+  const otpRequestLockRef = useRef(false);
   const [otpInput, setOtpInput] = useState('');
   const [maskedTarget, setMaskedTarget] = useState('');
   const [otpEmail, setOtpEmail] = useState('');
@@ -99,6 +104,7 @@ export function LoginPage() {
     setOtpStep('email');
     setOtpVerifyType('email');
     setLoginOtpVisible(false);
+    setLoginOtpSent(false);
     setLoginOtpInput('');
     setLoginOtpSentNotice(null);
     setOtpInput('');
@@ -108,58 +114,82 @@ export function LoginPage() {
     clearAuthError();
   };
 
+  const requestLoginEmailOtp = async (targetEmail: string, isResend = false) => {
+    if (otpRequestLockRef.current || (isResend && resendCooldown > 0)) return;
+    const cleanEmail = targetEmail.trim();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setLocalError('Please enter a valid registered email address.');
+      return;
+    }
+
+    otpRequestLockRef.current = true;
+    setLocalError(null);
+    clearAuthError();
+    setResending(true);
+    setLoginOtpVisible(true);
+
+    try {
+      const sent = await sendSupabaseEmailOtp(cleanEmail);
+      setOtpVerifyType('email');
+      setOtpEmail(sent.email);
+      setMaskedTarget(sent.maskedEmail);
+      setLoginOtpSent(true);
+      setLoginOtpInput('');
+      setResendCooldown(OTP_RESEND_COOLDOWN_SECONDS);
+      setLoginOtpSentNotice(
+        isResend
+          ? `A new 6-digit OTP was sent to ${sent.maskedEmail}.`
+          : `6-digit OTP sent to ${sent.maskedEmail}. Enter it below to complete sign-in.`
+      );
+    } catch (err: unknown) {
+      setLocalError(
+        err instanceof Error ? err.message : 'Could not send OTP. Please try again.'
+      );
+    } finally {
+      otpRequestLockRef.current = false;
+      setResending(false);
+    }
+  };
+
   const handlePrimarySubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (busy || resending) return;
     setLocalError(null);
     clearAuthError();
     setBusy(true);
     try {
       if (authMode === 'login') {
         const cleanEmail = email.trim();
+        if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+          throw new Error('Please enter a valid registered email address.');
+        }
+
         if (!loginOtpVisible) {
-          // Reveal the inline OTP box directly below the email/password fields when Sign In is clicked
+          // Reveal the inline 6-digit OTP box directly below Email & Password when "Sign in to SHIFT" is clicked
           setLoginOtpVisible(true);
           setLoginOtpInput('');
           setLoginOtpSentNotice(null);
-
-          if (await isSupabaseConfigured()) {
-            const sent = await sendSupabaseEmailOtp(cleanEmail);
-            setOtpEmail(sent.email);
-            setMaskedTarget(sent.maskedEmail);
-            setLoginOtpSentNotice(
-              `Enter the 6-digit OTP sent to ${sent.maskedEmail} to complete sign-in.`
-            );
-            setResendCooldown(OTP_RESEND_COOLDOWN_SECONDS);
-          } else {
-            setLoginOtpSentNotice(
-              'Enter your 6-digit verification code below to complete sign-in.'
-            );
-          }
+          setBusy(false);
+          await requestLoginEmailOtp(cleanEmail, false);
           return;
         }
 
         const cleanCode = loginOtpInput.trim();
         if (!/^\d{6}$/.test(cleanCode)) {
-          throw new Error('Please enter the 6-digit OTP code.');
+          throw new Error('Please enter the 6-digit OTP sent to your email.');
         }
 
-        if (await isSupabaseConfigured()) {
-          const verified = await verifySupabaseEmailOtp({
-            email: otpEmail || cleanEmail,
-            token: cleanCode,
-            type: 'email',
-          });
-          const synced = await supabaseStore.syncSupabaseUser(
-            verified.user,
-            'supabase-otp'
-          );
-          completeEmailOtpLogin(synced.token, synced.user);
-          redirectToDashboard();
-          return;
-        }
-
-        const res = await api.login({ email: cleanEmail, password });
-        completeEmailOtpLogin(res.token, res.user);
+        // Verify OTP strictly via Supabase Auth — never allow login with an invalid or expired code
+        const verified = await verifySupabaseEmailOtp({
+          email: otpEmail || cleanEmail,
+          token: cleanCode,
+          type: 'email',
+        });
+        const synced = await supabaseStore.syncSupabaseUser(
+          verified.user,
+          'supabase-otp'
+        );
+        completeEmailOtpLogin(synced.token, synced.user);
         redirectToDashboard();
         return;
       }
@@ -271,7 +301,13 @@ export function LoginPage() {
   };
 
   const handleResendOtp = async () => {
-    if (resendCooldown > 0) return;
+    if (resendCooldown > 0 || resending || otpRequestLockRef.current) return;
+    if (authMode === 'login') {
+      await requestLoginEmailOtp(otpEmail || email, loginOtpSent);
+      return;
+    }
+
+    otpRequestLockRef.current = true;
     setLocalError(null);
     clearAuthError();
     setResentNotice(false);
@@ -296,14 +332,7 @@ export function LoginPage() {
       setOtpVerifyType('email');
       setOtpEmail(sent.email);
       setMaskedTarget(sent.maskedEmail);
-      if (authMode === 'login') {
-        setLoginOtpInput('');
-        setLoginOtpSentNotice(
-          `A new 6-digit OTP was sent to ${sent.maskedEmail}.`
-        );
-      } else {
-        setOtpInput('');
-      }
+      setOtpInput('');
       setResentNotice(true);
       setResendCooldown(OTP_RESEND_COOLDOWN_SECONDS);
     } catch (err: unknown) {
@@ -311,6 +340,7 @@ export function LoginPage() {
         err instanceof Error ? err.message : 'Could not resend code.'
       );
     } finally {
+      otpRequestLockRef.current = false;
       setResending(false);
     }
   };
@@ -489,8 +519,10 @@ export function LoginPage() {
                         setEmail(e.target.value);
                         if (authMode === 'login' && loginOtpVisible) {
                           setLoginOtpVisible(false);
+                          setLoginOtpSent(false);
                           setLoginOtpInput('');
                           setLoginOtpSentNotice(null);
+                          setResendCooldown(0);
                         }
                       }}
                       placeholder="you@example.com"
@@ -547,68 +579,81 @@ export function LoginPage() {
               )}
 
               {authMode === 'login' && loginOtpVisible && (
-                <div className="p-4 rounded-2xl bg-white border border-[#D8E2DC] space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
+                <div className="p-4 rounded-2xl bg-white border border-[#D8E2DC] space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <label
                       htmlFor="shift-login-otp"
                       className="inline-flex items-center gap-1.5 text-xs font-medium text-[#1E293B]"
                     >
                       <KeyRound className="w-3.5 h-3.5 text-[#4A6B5D]" strokeWidth={1.9} />
-                      <span>6-Digit OTP Code</span>
+                      <span>6-Digit OTP Verification</span>
                     </label>
                     <button
                       type="button"
-                      onClick={handleResendOtp}
+                      onClick={() => requestLoginEmailOtp(otpEmail || email, loginOtpSent)}
                       disabled={busy || resending || resendCooldown > 0}
-                      className="text-xs font-medium text-[#D97757] hover:text-[#BF6243] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer tabular-nums"
+                      className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#FAF8F5] border border-[#E3DBD0] text-xs font-medium text-[#D97757] hover:text-[#BF6243] hover:border-[#D97757]/40 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer transition tabular-nums"
                     >
-                      {resending
-                        ? 'Sending...'
-                        : resendCooldown > 0
-                          ? `Resend (${resendCooldown}s)`
-                          : 'Resend code'}
+                      {resending && (
+                        <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                      )}
+                      <span>
+                        {resending
+                          ? 'Sending OTP...'
+                          : resendCooldown > 0
+                            ? `Resend OTP (${resendCooldown}s)`
+                            : loginOtpSent
+                              ? 'Resend OTP'
+                              : 'Send OTP'}
+                      </span>
                     </button>
                   </div>
-                  <input
+
+                  <OtpCodeInput
                     id="shift-login-otp"
-                    type="text"
-                    inputMode="numeric"
-                    autoComplete="one-time-code"
-                    pattern="[0-9]{6}"
-                    maxLength={6}
-                    required
-                    autoFocus
                     value={loginOtpInput}
-                    onChange={(e) =>
-                      setLoginOtpInput(e.target.value.replace(/\D/g, '').slice(0, 6))
-                    }
-                    placeholder="000000"
-                    className="w-full px-4 py-3 rounded-xl bg-[#FAF8F5] border border-[#E3DBD0] text-center font-mono text-lg tracking-[0.4em] text-[#1E293B] placeholder:text-[#CBD5E1] focus:outline-none focus:border-[#4A6B5D] focus:ring-2 focus:ring-[#4A6B5D]/15 transition tabular-nums"
+                    onChange={setLoginOtpInput}
+                    disabled={busy}
+                    autoFocus
+                    ariaLabel="6-digit sign-in OTP verification code"
                   />
+
                   {loginOtpSentNotice && (
-                    <p className="text-xs text-[#4A6B5D] leading-relaxed">
-                      {loginOtpSentNotice}
-                    </p>
+                    <div
+                      role="status"
+                      className="flex items-start gap-2 px-3 py-2 rounded-xl bg-[#EDF5F0] border border-[#C6DDD0] text-xs text-[#2F5243] leading-relaxed"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#4A6B5D]" />
+                      <span>{loginOtpSentNotice}</span>
+                    </div>
                   )}
                 </div>
               )}
 
               <button
                 type="submit"
-                disabled={busy}
+                disabled={
+                  busy ||
+                  resending ||
+                  (authMode === 'login' && loginOtpVisible && loginOtpInput.length !== 6)
+                }
                 className="w-full inline-flex items-center justify-center gap-2 px-6 py-3.5 rounded-full bg-[#1E293B] text-white text-sm font-medium hover:bg-[#0F172A] active:scale-[0.99] transition-all duration-200 disabled:opacity-60 cursor-pointer"
               >
-                {(authMode === 'otp' ||
-                  authMode === 'phone' ||
-                  (authMode === 'login' && loginOtpVisible)) && (
-                  <ShieldCheck className="w-4 h-4 shrink-0" strokeWidth={1.9} />
+                {busy || resending ? (
+                  <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+                ) : (
+                  (authMode === 'otp' ||
+                    authMode === 'phone' ||
+                    (authMode === 'login' && loginOtpVisible)) && (
+                    <ShieldCheck className="w-4 h-4 shrink-0" strokeWidth={1.9} />
+                  )
                 )}
                 <span>
-                  {busy
+                  {busy || resending
                     ? authMode === 'login'
-                      ? loginOtpVisible
-                        ? 'Verifying OTP...'
-                        : 'Sending OTP...'
+                      ? resending
+                        ? 'Sending OTP...'
+                        : 'Verifying OTP...'
                       : authMode === 'signup'
                         ? 'Creating account...'
                         : authMode === 'phone'
@@ -617,14 +662,16 @@ export function LoginPage() {
                     : authMode === 'login'
                       ? loginOtpVisible
                         ? 'Verify OTP & Sign In'
-                        : 'Sign In'
+                        : 'Sign in to SHIFT'
                       : authMode === 'signup'
                         ? 'Create Account'
                         : authMode === 'phone'
                           ? 'Send SMS Code'
                           : 'Send OTP'}
                 </span>
-                <ArrowRight className="w-4 h-4 shrink-0" strokeWidth={1.9} />
+                {!(busy || resending) && (
+                  <ArrowRight className="w-4 h-4 shrink-0" strokeWidth={1.9} />
+                )}
               </button>
             </form>
           ) : (
@@ -649,7 +696,10 @@ export function LoginPage() {
                       . Enter it below to finish signing in.
                     </p>
                     {resentNotice && (
-                      <p className="text-[#4A6B5D] mt-1.5 text-xs font-medium">
+                      <p
+                        role="status"
+                        className="text-[#4A6B5D] mt-1.5 text-xs font-medium"
+                      >
                         {authMode === 'phone'
                           ? 'A new SMS verification code was sent to your phone.'
                           : 'A new verification code was sent to your inbox.'}
@@ -662,24 +712,17 @@ export function LoginPage() {
               <div>
                 <label
                   htmlFor="shift-otp"
-                  className="block text-xs font-medium text-[#475569] mb-1.5"
+                  className="block text-xs font-medium text-[#475569] mb-2"
                 >
                   6-Digit Verification Code
                 </label>
-                <input
+                <OtpCodeInput
                   id="shift-otp"
-                  type="text"
-                  inputMode="numeric"
-                  autoComplete="one-time-code"
-                  pattern="[0-9]{6}"
-                  maxLength={6}
-                  required
                   value={otpInput}
-                  onChange={(e) =>
-                    setOtpInput(e.target.value.replace(/\D/g, '').slice(0, 6))
-                  }
-                  placeholder="000000"
-                  className="w-full px-4 py-3.5 rounded-2xl bg-white border border-[#E3DBD0] text-center font-mono text-xl tracking-[0.4em] text-[#1E293B] placeholder:text-[#CBD5E1] focus:outline-none focus:border-[#4A6B5D] focus:ring-2 focus:ring-[#4A6B5D]/15 transition tabular-nums"
+                  onChange={setOtpInput}
+                  disabled={busy}
+                  autoFocus
+                  ariaLabel="6-digit verification code"
                 />
               </div>
 
@@ -688,8 +731,11 @@ export function LoginPage() {
                 disabled={busy || resending || otpInput.length !== 6}
                 className="w-full inline-flex items-center justify-center gap-2 px-6 py-3.5 rounded-full bg-[#4A6B5D] text-white text-sm font-medium hover:bg-[#3A564A] active:scale-[0.99] transition-all duration-200 disabled:opacity-50 cursor-pointer"
               >
+                {busy && <Loader2 className="w-4 h-4 shrink-0 animate-spin" />}
                 <span>{busy ? 'Verifying...' : 'Verify & Sign In'}</span>
-                <ArrowRight className="w-4 h-4 shrink-0" strokeWidth={1.9} />
+                {!busy && (
+                  <ArrowRight className="w-4 h-4 shrink-0" strokeWidth={1.9} />
+                )}
               </button>
 
               <div className="flex items-center justify-between pt-1 text-xs">
