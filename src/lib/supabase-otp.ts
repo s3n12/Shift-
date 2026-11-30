@@ -176,6 +176,49 @@ export function maskEmailTarget(email: string): string {
   return `${visible}@${domain}`;
 }
 
+export const USERNAME_PATTERN = /^[a-z0-9_]{3,30}$/;
+export const GENERIC_LOGIN_ERROR = 'Invalid email, username, or password.';
+
+export function normalizeUsername(rawInput: string): string {
+  return (rawInput || '').trim().toLowerCase();
+}
+
+export function validateUsername(rawInput: string): string {
+  const normalized = normalizeUsername(rawInput);
+  if (!normalized) {
+    throw new Error('Please choose a username.');
+  }
+  if (normalized.includes('@')) {
+    throw new Error('Username cannot contain "@". Use letters, numbers, or underscores.');
+  }
+  if (!USERNAME_PATTERN.test(normalized)) {
+    throw new Error(
+      'Username must be 3–30 characters using only lowercase letters, numbers, and underscores.'
+    );
+  }
+  return normalized;
+}
+
+export type LoginIdentifier =
+  | { type: 'email'; email: string }
+  | { type: 'username'; username: string };
+
+export function classifyLoginIdentifier(rawInput: string): LoginIdentifier {
+  const trimmed = (rawInput || '').trim();
+  if (!trimmed) {
+    throw new Error('Please enter your email address or username.');
+  }
+  if (trimmed.includes('@')) {
+    const { email } = parseEmailOtpTarget(trimmed);
+    return { type: 'email', email };
+  }
+  const username = normalizeUsername(trimmed);
+  if (!USERNAME_PATTERN.test(username)) {
+    throw new Error(GENERIC_LOGIN_ERROR);
+  }
+  return { type: 'username', username };
+}
+
 export function parseEmailOtpTarget(rawInput: string): ParsedEmailTarget {
   const email = (rawInput || '').trim().toLowerCase();
   if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
@@ -336,7 +379,22 @@ export function formatSupabaseOtpError(
     lower.includes('invalid login credentials') ||
     lower.includes('invalid_credentials')
   ) {
-    return 'Invalid email or password.';
+    return GENERIC_LOGIN_ERROR;
+  }
+  if (
+    lower.includes('profiles_username_lower_unique_idx') ||
+    (lower.includes('duplicate key') && lower.includes('username')) ||
+    lower.includes('username_already_taken') ||
+    (action === 'signup' && lower.includes('database error saving new user'))
+  ) {
+    return 'That username is already taken. Please choose a different username.';
+  }
+  if (
+    action === 'signup' &&
+    (lower.includes('user already registered') ||
+      lower.includes('already been registered'))
+  ) {
+    return 'An account with this email already exists. Try signing in instead.';
   }
   if (lower.includes('email not confirmed')) {
     return 'Please confirm your email address before signing in.';

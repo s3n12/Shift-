@@ -52,7 +52,7 @@ test('verifyPassword accepts correct password and rejects wrong/random passwords
 test('formatSupabaseOtpError formats invalid credentials, non-enumerating OTP send errors, and expired OTP clearly', () => {
   assert.equal(
     formatSupabaseOtpError(new Error('Invalid login credentials'), 'login'),
-    'Invalid email or password.'
+    'Invalid email, username, or password.'
   );
   assert.equal(
     formatSupabaseOtpError(new Error('Signups not allowed for otp'), 'send'),
@@ -62,6 +62,27 @@ test('formatSupabaseOtpError formats invalid credentials, non-enumerating OTP se
     formatSupabaseOtpError(new Error('Token has expired or is invalid'), 'verify'),
     'This 6-digit code is invalid or expired. Please check the code or click Resend code.'
   );
+});
+
+test('service-role key is strictly confined to the Supabase Edge Function and never referenced in browser auth code', () => {
+  const edgeFnPath = path.resolve(
+    process.cwd(),
+    'supabase/functions/resolve-username-login/index.ts'
+  );
+  assert.equal(fs.existsSync(edgeFnPath), true);
+  const edgeSource = fs.readFileSync(edgeFnPath, 'utf8');
+  assert.equal(edgeSource.includes("Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')"), true);
+
+  for (const relPath of [
+    'src/lib/supabase.ts',
+    'src/lib/supabase-store.ts',
+    'src/context/AuthContext.tsx',
+    'src/pages/LoginPage.tsx',
+  ]) {
+    const src = fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf8');
+    assert.equal(src.includes('SUPABASE_SERVICE_ROLE_KEY'), false, `${relPath} must not reference service role key`);
+    assert.equal(src.includes('service_role'), false, `${relPath} must not contain service_role`);
+  }
 });
 
 test('vercel-store fake client-side auth file is removed and api.ts fails closed', () => {

@@ -1,11 +1,16 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import supabasePublicConfig from '../../supabase-config.json';
 import {
+  classifyLoginIdentifier,
   formatSupabaseOtpError,
+  GENERIC_LOGIN_ERROR,
   MIN_RESET_PASSWORD_LENGTH,
+  normalizeUsername,
   parseEmailOtpTarget,
   resolveAuthRedirectUrl,
   resolveSupabaseConfig,
+  USERNAME_PATTERN,
+  validateUsername,
   type ParsedEmailTarget,
   type SupabaseConfig,
 } from './supabase-otp.ts';
@@ -14,6 +19,7 @@ export interface SupabaseAuthUser {
   id: string;
   email: string | null;
   phone: string | null;
+  username?: string | null;
   displayName: string | null;
   passwordResetPending?: boolean;
 }
@@ -67,10 +73,19 @@ function extractUser(
         ? sbUser.user_metadata.name
         : null;
 
+  const rawMetadataUsername =
+    typeof sbUser.user_metadata?.username === 'string'
+      ? normalizeUsername(sbUser.user_metadata.username)
+      : '';
+  const metadataUsername = USERNAME_PATTERN.test(rawMetadataUsername)
+    ? rawMetadataUsername
+    : null;
+
   return {
     id: sbUser.id,
     email: sbUser.email || fallbackEmail || null,
     phone: sbUser.phone || null,
+    username: metadataUsername,
     displayName: metadataName,
     passwordResetPending:
       sbUser.user_metadata?.shift_password_reset_pending === true,
@@ -336,6 +351,71 @@ export async function updateSupabaseUserPassword(
   };
 }
 
+const DEFAULT_USERNAME_EDGE_FUNCTION = 'resolve-username-login';
+
+function getUsernameEdgeFunctionName(): string {
+  const configured =
+    typeof import.meta.env.VITE_SUPABASE_USERNAME_FUNCTION === 'string'
+      ? import.meta.env.VITE_SUPABASE_USERNAME_FUNCTION.trim()
+      : '';
+  return /^[a-z0-9-]+$/i.test(configured)
+    ? configured
+    : DEFAULT_USERNAME_EDGE_FUNCTION;
+}
+
+/**
+ * Resolves a username to its account email strictly via the Supabase Edge
+ * Function (server-side lookup with credential check before returning the
+ * email). Never performs public DB lookups or exposes account existence.
+ */
+export async function resolveUsernameEmailViaEdgeFunction(params: {
+  username: string;
+  password: string;
+}): Promise<string> {
+  const normalizedUsername = normalizeUsername(params.username);
+  if (
+    !USERNAME_PATTERN.test(normalizedUsername) ||
+    !params.password ||
+    params.password.length < 6
+  ) {
+    throw new Error(GENERIC_LOGIN_ERROR);
+  }
+
+  const client = await getSupabaseClient();
+  const functionName = getUsernameEdgeFunctionName();
+
+  const { data, error } = await client.functions.invoke<{
+    email?: unknown;
+    error?: unknown;
+  }>(functionName, {
+    body: {
+      username: normalizedUsername,
+      password: params.password,
+    },
+  });
+
+  if (error) {
+    const status = (error as { context?: { status?: number } })?.context?.status;
+    if (status === 401 || status === 400 || status === 403) {
+      throw new Error(GENERIC_LOGIN_ERROR);
+    }
+    if (status === 404) {
+      throw new Error(
+        'Username login Edge Function is not deployed yet. Sign in with your email address or deploy resolve-username-login in Supabase.'
+      );
+    }
+    throw new Error(GENERIC_LOGIN_ERROR);
+  }
+
+  const resolvedEmail =
+    typeof data?.email === 'string' ? data.email.trim().toLowerCase() : '';
+  if (!resolvedEmail || !resolvedEmail.includes('@')) {
+    throw new Error(GENERIC_LOGIN_ERROR);
+  }
+
+  return resolvedEmail;
+}
+
 export async function signInWithSupabasePassword(params: {
   email: string;
   password: string;
@@ -356,10 +436,59 @@ export async function signInWithSupabasePassword(params: {
   }
 
   if (!data.session || !data.user) {
-    throw new Error('Unable to start your session. Please try again.');
+    throw new Error(GENERIC_LOGIN_ERROR);
   }
 
   const extracted = extractUser(data.user, email);
+  if (extracted.passwordResetPending) {
+    await client.auth
+      .updateUser({ data: { shift_password_reset_pending: false } })
+      .catch(() => {});
+  }
+
+  return {
+    accessToken: data.session.access_token,
+    user: { ...extracted, passwordResetPending: false },
+  };
+}
+
+/**
+ * Authenticates using either an email address (contains "@") or a username.
+ * Usernames are resolved exclusively through the Supabase Edge Function,
+ * then authenticated via supabase.auth.signInWithPassword({ email, password }).
+ */
+export async function signInWithSupabaseIdentifier(params: {
+  identifier: string;
+  password: string;
+}): Promise<SupabaseAuthSessionResult> {
+  if (!params.password || params.password.length < 6) {
+    throw new Error('Please enter your password (at least 6 characters).');
+  }
+
+  const classified = classifyLoginIdentifier(params.identifier);
+  if (classified.type === 'email') {
+    return signInWithSupabasePassword({
+      email: classified.email,
+      password: params.password,
+    });
+  }
+
+  const resolvedEmail = await resolveUsernameEmailViaEdgeFunction({
+    username: classified.username,
+    password: params.password,
+  });
+
+  const client = await getSupabaseClient();
+  const { data, error } = await client.auth.signInWithPassword({
+    email: resolvedEmail,
+    password: params.password,
+  });
+
+  if (error || !data.session || !data.user) {
+    throw new Error(GENERIC_LOGIN_ERROR);
+  }
+
+  const extracted = extractUser(data.user, resolvedEmail);
   if (extracted.passwordResetPending) {
     await client.auth
       .updateUser({ data: { shift_password_reset_pending: false } })
@@ -376,11 +505,14 @@ export async function signUpWithSupabasePassword(params: {
   email: string;
   password: string;
   displayName?: string;
+  username?: string;
 }): Promise<
   | ({ needsEmailConfirmation: false } & SupabaseAuthSessionResult)
-  | { needsEmailConfirmation: true; target: ParsedEmailTarget }
+  | { needsEmailConfirmation: true; target: ParsedEmailTarget; username?: string }
 > {
   const target = parseEmailOtpTarget(params.email);
+  const normalizedUsername =
+    params.username !== undefined ? validateUsername(params.username) : undefined;
   if (!params.password || params.password.length < 6) {
     throw new Error('Password must be at least 6 characters.');
   }
@@ -389,12 +521,16 @@ export async function signUpWithSupabasePassword(params: {
   const cleanName = params.displayName?.trim() || undefined;
   const emailRedirectTo = getAuthRedirectUrl();
 
+  const metadata: Record<string, string> = {};
+  if (cleanName) metadata.full_name = cleanName;
+  if (normalizedUsername) metadata.username = normalizedUsername;
+
   const { data, error } = await client.auth.signUp({
     email: target.email,
     password: params.password,
     options: {
       emailRedirectTo,
-      ...(cleanName ? { data: { full_name: cleanName } } : {}),
+      ...(Object.keys(metadata).length > 0 ? { data: metadata } : {}),
     },
   });
 
@@ -406,13 +542,17 @@ export async function signUpWithSupabasePassword(params: {
     return {
       needsEmailConfirmation: false,
       accessToken: data.session.access_token,
-      user: extractUser(data.user, target.email),
+      user: {
+        ...extractUser(data.user, target.email),
+        ...(normalizedUsername ? { username: normalizedUsername } : {}),
+      },
     };
   }
 
   return {
     needsEmailConfirmation: true,
     target,
+    ...(normalizedUsername ? { username: normalizedUsername } : {}),
   };
 }
 

@@ -179,8 +179,14 @@ export const supabaseStore = {
     sbUser: SupabaseAuthUser,
     authProvider = 'supabase-otp'
   ): Promise<{ token: string; user: UserProfile }> {
+    const normalizedUsername =
+      typeof sbUser.username === 'string' && sbUser.username.trim()
+        ? sbUser.username.trim().toLowerCase()
+        : null;
+
     const fallbackName =
       sbUser.displayName ||
+      normalizedUsername ||
       (sbUser.email ? sbUser.email.split('@')[0] : sbUser.phone || 'Shift Member');
 
     const profile: UserProfile = {
@@ -188,52 +194,126 @@ export const supabaseStore = {
       uid: sbUser.id,
       email: sbUser.email,
       phone: sbUser.phone,
+      username: normalizedUsername,
       displayName: fallbackName,
       authProvider,
     };
 
+    const isMissingUsernameColumnError = (err: unknown): boolean => {
+      if (!err || typeof err !== 'object') return false;
+      const code = String((err as { code?: unknown }).code || '');
+      const message = String((err as { message?: unknown }).message || '').toLowerCase();
+      return (
+        (code === '42703' || code === 'PGRST204') &&
+        message.includes('username')
+      );
+    };
+
+    const isDuplicateUsernameError = (err: unknown): boolean => {
+      if (!err || typeof err !== 'object') return false;
+      const code = String((err as { code?: unknown }).code || '');
+      const message = String((err as { message?: unknown }).message || '').toLowerCase();
+      return (
+        code === '23505' &&
+        (message.includes('username') ||
+          message.includes('profiles_username_lower_unique_idx'))
+      );
+    };
+
     try {
       const client = await getSupabaseClient();
-      const { data: existing, error: selectErr } = await client
+      let supportsUsernameColumn = true;
+      let existing: {
+        id: string;
+        email: string | null;
+        phone: string | null;
+        display_name: string | null;
+        username?: string | null;
+        auth_provider: string | null;
+        seeded: boolean;
+      } | null = null;
+
+      const withUsernameSelect = await client
         .from('profiles')
-        .select('id, email, phone, display_name, auth_provider, seeded')
+        .select('id, email, phone, display_name, username, auth_provider, seeded')
         .eq('id', sbUser.id)
         .maybeSingle();
 
-      if (selectErr) {
-        // Allow sign-in to complete even if schema.sql hasn't been executed yet;
-        // table queries will surface the clear SQL setup banner inside Shift.
-        if (isMissingTableError(selectErr)) {
+      if (withUsernameSelect.error) {
+        if (isMissingUsernameColumnError(withUsernameSelect.error)) {
+          supportsUsernameColumn = false;
+          const legacySelect = await client
+            .from('profiles')
+            .select('id, email, phone, display_name, auth_provider, seeded')
+            .eq('id', sbUser.id)
+            .maybeSingle();
+          if (legacySelect.error) {
+            if (isMissingTableError(legacySelect.error)) {
+              return { token: SUPABASE_SESSION_TOKEN, user: profile };
+            }
+            throw legacySelect.error;
+          }
+          existing = legacySelect.data;
+        } else if (isMissingTableError(withUsernameSelect.error)) {
           return { token: SUPABASE_SESSION_TOKEN, user: profile };
+        } else {
+          throw withUsernameSelect.error;
         }
-        throw selectErr;
+      } else {
+        existing = withUsernameSelect.data;
       }
 
       const displayName =
         existing?.display_name || sbUser.displayName || fallbackName;
+      const resolvedUsername =
+        existing?.username || normalizedUsername || null;
 
       if (!existing) {
-        const { error: insertErr } = await client.from('profiles').insert({
+        const insertPayload: Record<string, unknown> = {
           id: sbUser.id,
           email: sbUser.email,
           phone: sbUser.phone,
           display_name: clampString(displayName, 120),
           auth_provider: authProvider,
           seeded: false,
-        });
+        };
+        if (supportsUsernameColumn && resolvedUsername) {
+          insertPayload.username = resolvedUsername;
+        }
+        const { error: insertErr } = await client
+          .from('profiles')
+          .insert(insertPayload);
         if (insertErr && !isMissingTableError(insertErr)) {
+          if (isDuplicateUsernameError(insertErr)) {
+            throw new Error(
+              'That username is already taken. Please choose a different username.'
+            );
+          }
           throw insertErr;
         }
       } else {
-        await client
+        const updatePayload: Record<string, unknown> = {
+          email: sbUser.email ?? existing.email,
+          phone: sbUser.phone ?? existing.phone,
+          display_name: clampString(displayName, 120),
+          updated_at: new Date().toISOString(),
+        };
+        if (
+          supportsUsernameColumn &&
+          !existing.username &&
+          normalizedUsername
+        ) {
+          updatePayload.username = normalizedUsername;
+        }
+        const { error: updateErr } = await client
           .from('profiles')
-          .update({
-            email: sbUser.email ?? existing.email,
-            phone: sbUser.phone ?? existing.phone,
-            display_name: clampString(displayName, 120),
-            updated_at: new Date().toISOString(),
-          })
+          .update(updatePayload)
           .eq('id', sbUser.id);
+        if (updateErr && isDuplicateUsernameError(updateErr)) {
+          throw new Error(
+            'That username is already taken. Please choose a different username.'
+          );
+        }
       }
 
       if (!existing?.seeded) {
@@ -248,6 +328,7 @@ export const supabaseStore = {
         token: SUPABASE_SESSION_TOKEN,
         user: {
           ...profile,
+          username: resolvedUsername,
           displayName,
           authProvider: existing?.auth_provider || authProvider,
         },
@@ -255,6 +336,9 @@ export const supabaseStore = {
     } catch (err) {
       if (isMissingTableError(err)) {
         return { token: SUPABASE_SESSION_TOKEN, user: profile };
+      }
+      if (err instanceof Error && err.message.includes('already taken')) {
+        throw err;
       }
       throw new Error(
         formatSupabaseDbError(err, 'Unable to sync your Supabase profile.')

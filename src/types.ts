@@ -7,6 +7,7 @@ export interface UserProfile {
   uid: string;
   email: string | null;
   phone?: string | null;
+  username?: string | null;
   displayName: string | null;
   authProvider: string;
 }

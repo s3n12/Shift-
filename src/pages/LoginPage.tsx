@@ -3,6 +3,8 @@ import type { ConfirmationResult } from 'firebase/auth';
 import {
   ArrowLeft,
   ArrowRight,
+  AtSign,
+  CheckCircle2,
   Eye,
   EyeOff,
   KeyRound,
@@ -26,9 +28,11 @@ import {
   verifySupabaseEmailOtp,
 } from '../lib/supabase.ts';
 import {
+  classifyLoginIdentifier,
   maskEmailTarget,
   MIN_RESET_PASSWORD_LENGTH,
   validateNewPassword,
+  validateUsername,
 } from '../lib/supabase-otp.ts';
 import { useAuth } from '../context/AuthContext.tsx';
 import { LOGIN_HERO_IMAGE } from '../types.ts';
@@ -71,6 +75,8 @@ export function LoginPage() {
   const [showNewPassword, setShowNewPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [displayName, setDisplayName] = useState('');
+  const [username, setUsername] = useState('');
+  const [signupNotice, setSignupNotice] = useState<string | null>(null);
   const [dialCode, setDialCode] = useState('+91');
   const [phoneInput, setPhoneInput] = useState('');
   const [phoneE164, setPhoneE164] = useState('');
@@ -182,6 +188,7 @@ export function LoginPage() {
     }
     setAuthMode(next);
     setOtpStep('email');
+    setSignupNotice(null);
     clearResetFlowFields();
   };
 
@@ -203,6 +210,7 @@ export function LoginPage() {
     e.preventDefault();
     if (busy || resending || savingPassword || cancellingReset) return;
     setLocalError(null);
+    setSignupNotice(null);
     clearAuthError();
 
     if (authMode === 'otp') {
@@ -213,33 +221,39 @@ export function LoginPage() {
     setBusy(true);
     try {
       if (authMode === 'login') {
-        const cleanEmail = email.trim();
-        if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-          throw new Error('Please enter a valid registered email address.');
-        }
+        classifyLoginIdentifier(email);
         if (!password || password.length < 6) {
           throw new Error('Please enter your password (at least 6 characters).');
         }
 
-        await loginWithEmail(cleanEmail, password);
+        await loginWithEmail(email.trim(), password);
         redirectToDashboard();
         return;
       }
 
       if (authMode === 'signup') {
-        const cleanEmail = email.trim();
+        const cleanEmail = email.trim().toLowerCase();
         if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
           throw new Error('Please enter a valid email address.');
         }
+        const normalizedUsername = validateUsername(username);
         if (!password || password.length < 6) {
           throw new Error('Password must be at least 6 characters.');
         }
 
-        await registerWithEmail(
+        const result = await registerWithEmail(
           cleanEmail,
           password,
-          displayName.trim() || undefined
+          displayName.trim() || undefined,
+          normalizedUsername
         );
+        if (result.needsEmailConfirmation) {
+          setSignupNotice(
+            `Account created for @${normalizedUsername}. Please check your email to confirm your address, then sign in with your email or username.`
+          );
+          setPassword('');
+          return;
+        }
         redirectToDashboard();
         return;
       }
@@ -506,6 +520,16 @@ export function LoginPage() {
             </div>
           )}
 
+          {signupNotice && (
+            <div
+              role="status"
+              className="mb-5 flex items-start gap-2.5 px-4 py-3 rounded-2xl bg-[#EDF5F0] border border-[#C6DDD0] text-sm text-[#2F5243]"
+            >
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-[#4A6B5D]" />
+              <span>{signupNotice}</span>
+            </div>
+          )}
+
           {isResetPasswordView ? (
             <form onSubmit={handleSaveNewPassword} className="space-y-4">
               <div className="p-4 rounded-2xl bg-white border border-[#D8E2DC]">
@@ -662,28 +686,63 @@ export function LoginPage() {
           ) : !isOtpVerifyView ? (
             <form onSubmit={handlePrimarySubmit} className="space-y-4">
               {authMode === 'signup' && (
-                <div>
-                  <label
-                    htmlFor="shift-name"
-                    className="block text-xs font-medium text-[#475569] mb-1.5"
-                  >
-                    Your name
-                  </label>
-                  <div className="relative">
-                    <User
-                      className="w-4 h-4 text-[#8C95A0] absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none"
-                      strokeWidth={1.8}
-                    />
-                    <input
-                      id="shift-name"
-                      type="text"
-                      value={displayName}
-                      onChange={(e) => setDisplayName(e.target.value)}
-                      placeholder="Alex Rivera"
-                      className="w-full pl-11 pr-4 py-3 rounded-2xl bg-white border border-[#E3DBD0] text-sm text-[#1E293B] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#1E293B] focus:ring-2 focus:ring-[#1E293B]/10 transition"
-                    />
+                <>
+                  <div>
+                    <label
+                      htmlFor="shift-name"
+                      className="block text-xs font-medium text-[#475569] mb-1.5"
+                    >
+                      Your name
+                    </label>
+                    <div className="relative">
+                      <User
+                        className="w-4 h-4 text-[#8C95A0] absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none"
+                        strokeWidth={1.8}
+                      />
+                      <input
+                        id="shift-name"
+                        type="text"
+                        value={displayName}
+                        onChange={(e) => setDisplayName(e.target.value)}
+                        placeholder="Alex Rivera"
+                        className="w-full pl-11 pr-4 py-3 rounded-2xl bg-white border border-[#E3DBD0] text-sm text-[#1E293B] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#1E293B] focus:ring-2 focus:ring-[#1E293B]/10 transition"
+                      />
+                    </div>
                   </div>
-                </div>
+
+                  <div>
+                    <label
+                      htmlFor="shift-username"
+                      className="block text-xs font-medium text-[#475569] mb-1.5"
+                    >
+                      Username
+                    </label>
+                    <div className="relative">
+                      <AtSign
+                        className="w-4 h-4 text-[#8C95A0] absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none"
+                        strokeWidth={1.8}
+                      />
+                      <input
+                        id="shift-username"
+                        type="text"
+                        required
+                        autoComplete="username"
+                        autoCapitalize="none"
+                        spellCheck={false}
+                        value={username}
+                        onChange={(e) => {
+                          setUsername(e.target.value.toLowerCase());
+                          if (localError) setLocalError(null);
+                        }}
+                        placeholder="alex_rivera"
+                        className="w-full pl-11 pr-4 py-3 rounded-2xl bg-white border border-[#E3DBD0] text-sm text-[#1E293B] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#1E293B] focus:ring-2 focus:ring-[#1E293B]/10 transition"
+                      />
+                    </div>
+                    <p className="mt-1.5 text-[11px] text-[#7B8490]">
+                      3–30 characters: lowercase letters, numbers, and underscores.
+                    </p>
+                  </div>
+                </>
               )}
 
               {authMode === 'phone' ? (
@@ -739,21 +798,34 @@ export function LoginPage() {
                     htmlFor="shift-email"
                     className="block text-xs font-medium text-[#475569] mb-1.5"
                   >
-                    Email address
+                    {authMode === 'login' ? 'Email or username' : 'Email address'}
                   </label>
                   <div className="relative">
-                    <Mail
-                      className="w-4 h-4 text-[#8C95A0] absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none"
-                      strokeWidth={1.8}
-                    />
+                    {authMode === 'login' && !email.includes('@') && email.trim().length > 0 ? (
+                      <AtSign
+                        className="w-4 h-4 text-[#8C95A0] absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none"
+                        strokeWidth={1.8}
+                      />
+                    ) : (
+                      <Mail
+                        className="w-4 h-4 text-[#8C95A0] absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none"
+                        strokeWidth={1.8}
+                      />
+                    )}
                     <input
                       id="shift-email"
-                      type="email"
+                      type={authMode === 'login' ? 'text' : 'email'}
                       required
-                      autoComplete="email"
+                      autoComplete={authMode === 'login' ? 'username' : 'email'}
+                      autoCapitalize="none"
+                      spellCheck={false}
                       value={email}
                       onChange={(e) => handleEmailChange(e.target.value)}
-                      placeholder="you@example.com"
+                      placeholder={
+                        authMode === 'login'
+                          ? 'you@example.com or username'
+                          : 'you@example.com'
+                      }
                       className="w-full pl-11 pr-4 py-3 rounded-2xl bg-white border border-[#E3DBD0] text-sm text-[#1E293B] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#1E293B] focus:ring-2 focus:ring-[#1E293B]/10 transition"
                     />
                   </div>

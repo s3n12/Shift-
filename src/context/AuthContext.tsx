@@ -30,16 +30,21 @@ import {
   getActiveSupabaseSession,
   isSupabaseConfigured,
   markSupabasePasswordResetPending,
+  signInWithSupabaseIdentifier,
   signInWithSupabasePassword,
   signOutSupabase,
+  signUpWithSupabasePassword,
   subscribeSupabaseAuthChanges,
   type SupabaseAuthSessionResult,
   type SupabaseAuthUser,
 } from '../lib/supabase.ts';
 import {
+  classifyLoginIdentifier,
   clearPasswordResetPendingState,
+  GENERIC_LOGIN_ERROR,
   isPasswordResetStateMatchingUser,
   readPasswordResetPendingState,
+  validateUsername,
   writePasswordResetPendingState,
 } from '../lib/supabase-otp.ts';
 import { SUPABASE_SESSION_TOKEN, supabaseStore } from '../lib/supabase-store.ts';
@@ -67,12 +72,16 @@ interface AuthContextValue {
   pendingResetEmail: string | null;
   clearAuthError: () => void;
   getToken: () => Promise<string | null>;
-  loginWithEmail: (email: string, password: string) => Promise<void>;
+  loginWithEmail: (identifier: string, password: string) => Promise<void>;
   registerWithEmail: (
     email: string,
     password: string,
-    displayName?: string
-  ) => Promise<{ verificationEmailSent: boolean }>;
+    displayName?: string,
+    username?: string
+  ) => Promise<{
+    verificationEmailSent: boolean;
+    needsEmailConfirmation?: boolean;
+  }>;
   loginWithGoogle: () => Promise<void>;
   completeFirebaseUserLogin: (fbUser: User) => Promise<void>;
   completeEmailOtpLogin: (token: string, profile: UserProfile) => Promise<void>;
@@ -482,9 +491,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const loginWithEmail = useCallback(
-    async (email: string, password: string) => {
+    async (identifier: string, password: string) => {
       setAuthError(null);
-      const cleanEmail = email.trim().toLowerCase();
 
       // Clear any stale reset pending state before attempting fresh password login
       pendingVerificationInFlightRef.current = false;
@@ -493,11 +501,32 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setPasswordResetPending(false);
       setPendingResetEmail(null);
 
-      // 1. Validate against Supabase Auth first so passwords set via Email OTP reset work immediately
+      const classified = classifyLoginIdentifier(identifier);
+
+      // Username login: resolve exclusively via Supabase Edge Function + signInWithPassword
+      if (classified.type === 'username') {
+        if (!(await isSupabaseConfigured())) {
+          throw new Error(
+            'Supabase is not configured. Please configure Supabase or sign in with your email address.'
+          );
+        }
+        const sbRes = await signInWithSupabaseIdentifier({
+          identifier: classified.username,
+          password,
+        });
+        await syncSupabaseSessionUser(
+          { ...sbRes.user, passwordResetPending: false },
+          'supabase-password'
+        );
+        return;
+      }
+
+      // Email login: validate against Supabase Auth first, then fall back to Firebase
+      // Email/Password for accounts originally registered in Firebase Auth
       if (await isSupabaseConfigured()) {
         try {
           const sbRes = await signInWithSupabasePassword({
-            email: cleanEmail,
+            email: classified.email,
             password,
           });
           await syncSupabaseSessionUser(
@@ -509,6 +538,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           const msg =
             sbErr instanceof Error ? sbErr.message.toLowerCase() : '';
           const isCredentialMismatch =
+            msg.includes('invalid email, username, or password') ||
             msg.includes('invalid email or password') ||
             msg.includes('invalid login credentials');
           if (!isCredentialMismatch) {
@@ -517,10 +547,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
       }
 
-      // 2. Fall back to Firebase Email/Password for accounts registered in Firebase Auth
       try {
         const fbUser = await signInWithFirebaseEmail({
-          email: cleanEmail,
+          email: classified.email,
           password,
         });
         await syncFirebaseUser(fbUser);
@@ -529,9 +558,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           fbErr instanceof Error ? fbErr.message.toLowerCase() : '';
         if (
           msg.includes('not enabled in firebase console') ||
-          msg.includes('invalid email or password')
+          msg.includes('invalid email or password') ||
+          msg.includes('invalid credential')
         ) {
-          throw new Error('Invalid email or password.');
+          throw new Error(GENERIC_LOGIN_ERROR);
         }
         throw fbErr;
       }
@@ -540,17 +570,64 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   const registerWithEmail = useCallback(
-    async (email: string, password: string, displayName?: string) => {
+    async (
+      email: string,
+      password: string,
+      displayName?: string,
+      username?: string
+    ) => {
       setAuthError(null);
+      const normalizedUsername =
+        username !== undefined ? validateUsername(username) : undefined;
+
+      if (await isSupabaseConfigured()) {
+        const res = await signUpWithSupabasePassword({
+          email,
+          password,
+          displayName,
+          username: normalizedUsername,
+        });
+
+        if (res.needsEmailConfirmation) {
+          return {
+            verificationEmailSent: true,
+            needsEmailConfirmation: true,
+          };
+        }
+
+        try {
+          await syncSupabaseSessionUser(
+            {
+              ...res.user,
+              username: normalizedUsername || res.user.username || null,
+              passwordResetPending: false,
+            },
+            'supabase-password'
+          );
+        } catch (syncErr: unknown) {
+          // If profile sync fails (e.g. duplicate username constraint), do not leave an un-synced session open
+          await signOutSupabase();
+          throw syncErr;
+        }
+
+        return {
+          verificationEmailSent: false,
+          needsEmailConfirmation: false,
+        };
+      }
+
       const result = await signUpWithFirebaseEmail({
         email,
         password,
         displayName,
       });
       await syncFirebaseUser(result.user);
-      return { verificationEmailSent: result.verificationEmailSent };
+      return {
+        verificationEmailSent: result.verificationEmailSent,
+        needsEmailConfirmation: false,
+      };
     },
-    [syncFirebaseUser]
+    [syncFirebaseUser, syncSupabaseSessionUser]
   );
 
   const loginWithGoogle = useCallback(async () => {
