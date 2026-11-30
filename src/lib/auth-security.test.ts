@@ -49,14 +49,14 @@ test('verifyPassword accepts correct password and rejects wrong/random passwords
   assert.equal(verifyPassword('', stored), false);
 });
 
-test('formatSupabaseOtpError formats invalid credentials, unregistered OTP, and expired OTP clearly', () => {
+test('formatSupabaseOtpError formats invalid credentials, non-enumerating OTP send errors, and expired OTP clearly', () => {
   assert.equal(
     formatSupabaseOtpError(new Error('Invalid login credentials'), 'login'),
     'Invalid email or password.'
   );
   assert.equal(
     formatSupabaseOtpError(new Error('Signups not allowed for otp'), 'send'),
-    'No registered account found for this email. Switch to Sign Up to create one.'
+    'Unable to send a verification code right now. Please check your email address and try again.'
   );
   assert.equal(
     formatSupabaseOtpError(new Error('Token has expired or is invalid'), 'verify'),

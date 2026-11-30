@@ -2,6 +2,7 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import supabasePublicConfig from '../../supabase-config.json';
 import {
   formatSupabaseOtpError,
+  MIN_RESET_PASSWORD_LENGTH,
   parseEmailOtpTarget,
   resolveAuthRedirectUrl,
   resolveSupabaseConfig,
@@ -14,6 +15,7 @@ export interface SupabaseAuthUser {
   email: string | null;
   phone: string | null;
   displayName: string | null;
+  passwordResetPending?: boolean;
 }
 
 export interface SupabaseAuthSessionResult {
@@ -70,6 +72,8 @@ function extractUser(
     email: sbUser.email || fallbackEmail || null,
     phone: sbUser.phone || null,
     displayName: metadataName,
+    passwordResetPending:
+      sbUser.user_metadata?.shift_password_reset_pending === true,
   };
 }
 
@@ -224,7 +228,7 @@ export async function verifySupabasePasswordCredentials(params: {
 
 export async function sendSupabaseEmailOtp(
   rawEmail: string,
-  options?: { shouldCreateUser?: boolean }
+  options?: { shouldCreateUser?: boolean; captchaToken?: string }
 ): Promise<ParsedEmailTarget> {
   const target = parseEmailOtpTarget(rawEmail);
   const client = await getSupabaseClient();
@@ -232,7 +236,8 @@ export async function sendSupabaseEmailOtp(
   const { error } = await client.auth.signInWithOtp({
     email: target.email,
     options: {
-      shouldCreateUser: options?.shouldCreateUser ?? true,
+      shouldCreateUser: options?.shouldCreateUser ?? false,
+      ...(options?.captchaToken ? { captchaToken: options.captchaToken } : {}),
     },
   });
 
@@ -276,6 +281,61 @@ export async function verifySupabaseEmailOtp(params: {
   };
 }
 
+/**
+ * Records the pending password-reset marker on the Supabase Auth user record
+ * so page reloads, new tabs, or cleared localStorage cannot bypass the
+ * "Set your new password" gate.
+ */
+export async function markSupabasePasswordResetPending(): Promise<void> {
+  const client = await getOptionalSupabaseClient();
+  if (!client) return;
+  try {
+    await client.auth.updateUser({
+      data: { shift_password_reset_pending: true },
+    });
+  } catch {
+    // Local storage + AuthContext pending lock remain enforced
+  }
+}
+
+export async function updateSupabaseUserPassword(
+  newPassword: string
+): Promise<SupabaseAuthUser> {
+  if (!newPassword || newPassword.length < MIN_RESET_PASSWORD_LENGTH) {
+    throw new Error(
+      `New password must be at least ${MIN_RESET_PASSWORD_LENGTH} characters.`
+    );
+  }
+
+  const client = await getSupabaseClient();
+  const { data: sessionData, error: sessionError } =
+    await client.auth.getSession();
+  if (sessionError || !sessionData.session) {
+    throw new Error(
+      'Your verification session expired. Please request a new verification code.'
+    );
+  }
+
+  const { data, error } = await client.auth.updateUser({
+    password: newPassword,
+    data: { shift_password_reset_pending: false },
+  });
+
+  if (error || !data.user) {
+    throw new Error(
+      formatSupabaseOtpError(
+        error || new Error('Could not update password.'),
+        'update-password'
+      )
+    );
+  }
+
+  return {
+    ...extractUser(data.user),
+    passwordResetPending: false,
+  };
+}
+
 export async function signInWithSupabasePassword(params: {
   email: string;
   password: string;
@@ -299,9 +359,16 @@ export async function signInWithSupabasePassword(params: {
     throw new Error('Unable to start your session. Please try again.');
   }
 
+  const extracted = extractUser(data.user, email);
+  if (extracted.passwordResetPending) {
+    await client.auth
+      .updateUser({ data: { shift_password_reset_pending: false } })
+      .catch(() => {});
+  }
+
   return {
     accessToken: data.session.access_token,
-    user: extractUser(data.user, email),
+    user: { ...extracted, passwordResetPending: false },
   };
 }
 
