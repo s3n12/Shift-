@@ -8,9 +8,7 @@ import {
 } from 'react';
 import { AuthProvider, useAuth } from './context/AuthContext.tsx';
 import { api } from './lib/api.ts';
-import { auth } from './lib/firebase.ts';
 import { Header } from './components/Header.tsx';
-import { ProtectedRoute } from './components/ProtectedRoute.tsx';
 import { LoginPage } from './pages/LoginPage.tsx';
 import { DashboardPage } from './pages/DashboardPage.tsx';
 import { HabitsPage } from './pages/HabitsPage.tsx';
@@ -71,7 +69,7 @@ class ShiftErrorBoundary extends Component<
 }
 
 function ShiftWorkspace() {
-  const { user, getToken, logout } = useAuth();
+  const { user, loading: authLoading, getToken, logout } = useAuth();
   const [mode, setMode] = useState<PlannerMode>('work');
   const [activePage, setActivePage] = useState<PageRoute>('dashboard');
 
@@ -97,23 +95,9 @@ function ShiftWorkspace() {
       setHabits(habitsRes.habits);
       setTrips(tripsRes.trips);
     } catch (err: unknown) {
-      const rawMessage =
-        err instanceof Error ? err.message : 'Unable to load your planner data.';
-      const isPermissionDenied =
-        rawMessage.toLowerCase().includes('permission-denied') ||
-        rawMessage.toLowerCase().includes('missing or insufficient permissions');
-      if (
-        isPermissionDenied &&
-        user.authProvider === 'email-password' &&
-        auth.currentUser &&
-        !auth.currentUser.emailVerified
-      ) {
-        setDataError(
-          'Your account is signed in. Please verify your email address from the link we sent to your inbox to enable cloud sync.'
-        );
-      } else {
-        setDataError(rawMessage);
-      }
+      setDataError(
+        err instanceof Error ? err.message : 'Unable to load your planner data.'
+      );
     } finally {
       setDataLoading(false);
     }
@@ -295,8 +279,21 @@ function ShiftWorkspace() {
     }
   };
 
+  if (authLoading) {
+    return (
+      <div className="min-h-screen bg-[#FAF8F5] flex items-center justify-center">
+        <div className="text-center space-y-3">
+          <p className="font-display text-2xl font-semibold tracking-tight text-[#1E293B]">
+            Shift
+          </p>
+          <p className="text-xs text-[#64748B]">Loading your workspace...</p>
+        </div>
+      </div>
+    );
+  }
+
   if (!user) {
-    return null;
+    return <LoginPage />;
   }
 
   return (
@@ -376,9 +373,7 @@ export default function App() {
   return (
     <ShiftErrorBoundary>
       <AuthProvider>
-        <ProtectedRoute fallback={<LoginPage />}>
-          <ShiftWorkspace />
-        </ProtectedRoute>
+        <ShiftWorkspace />
       </AuthProvider>
     </ShiftErrorBoundary>
   );

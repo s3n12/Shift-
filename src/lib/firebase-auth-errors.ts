@@ -6,7 +6,6 @@ export interface FirebasePublicConfigInput {
   firestoreDatabaseId?: string;
   storageBucket?: string;
   messagingSenderId?: string;
-  measurementId?: string;
 }
 
 function cleanValue(value: string | undefined): string {
@@ -48,59 +47,31 @@ function validSenderId(value: string | undefined): string {
   return /^\d{6,}$/.test(v) ? v : '';
 }
 
-function validMeasurementId(value: string | undefined): string {
-  const v = cleanValue(value);
-  return /^G-[A-Z0-9]+$/i.test(v) ? v : '';
-}
-
 export function resolveFirebaseWebConfig(
   envOverrides: FirebasePublicConfigInput,
   fallbackConfig: FirebasePublicConfigInput
-): Required<
-  Pick<
-    FirebasePublicConfigInput,
-    'apiKey' | 'authDomain' | 'projectId' | 'appId' | 'firestoreDatabaseId'
-  >
-> & {
+): Required<Pick<FirebasePublicConfigInput, 'apiKey' | 'authDomain' | 'projectId' | 'appId' | 'firestoreDatabaseId'>> & {
   storageBucket: string;
   messagingSenderId: string;
-  measurementId: string;
 } {
-  const overrideProjectId = validProjectId(envOverrides.projectId);
-  const fallbackProjectId = cleanValue(fallbackConfig.projectId);
-  const resolvedProjectId = overrideProjectId || fallbackProjectId;
-  const usesDifferentProject =
-    Boolean(overrideProjectId) &&
-    Boolean(fallbackProjectId) &&
-    overrideProjectId !== fallbackProjectId;
-
-  const explicitDbId = validDatabaseId(envOverrides.firestoreDatabaseId);
-  const fallbackDbId = usesDifferentProject
-    ? '(default)'
-    : cleanValue(fallbackConfig.firestoreDatabaseId) || '(default)';
-
   return {
     apiKey: validApiKey(envOverrides.apiKey) || cleanValue(fallbackConfig.apiKey),
     authDomain: validDomain(envOverrides.authDomain) || cleanValue(fallbackConfig.authDomain),
-    projectId: resolvedProjectId,
+    projectId: validProjectId(envOverrides.projectId) || cleanValue(fallbackConfig.projectId),
     appId: validAppId(envOverrides.appId) || cleanValue(fallbackConfig.appId),
-    firestoreDatabaseId: explicitDbId || fallbackDbId,
+    firestoreDatabaseId:
+      validDatabaseId(envOverrides.firestoreDatabaseId) ||
+      cleanValue(fallbackConfig.firestoreDatabaseId) ||
+      '(default)',
     storageBucket:
       validDomain(envOverrides.storageBucket) || cleanValue(fallbackConfig.storageBucket),
     messagingSenderId:
       validSenderId(envOverrides.messagingSenderId) ||
       cleanValue(fallbackConfig.messagingSenderId),
-    measurementId:
-      validMeasurementId(envOverrides.measurementId) ||
-      cleanValue(fallbackConfig.measurementId),
   };
 }
 
-function extractFirebaseErrorParts(error: unknown): {
-  code: string;
-  rawMessage: string;
-  combined: string;
-} {
+export function formatFirebaseGoogleError(error: unknown, hostname?: string): string {
   const code =
     typeof error === 'object' && error !== null && 'code' in error
       ? String((error as { code?: unknown }).code || '').toLowerCase()
@@ -111,70 +82,7 @@ function extractFirebaseErrorParts(error: unknown): {
       : typeof error === 'object' && error !== null && 'message' in error
         ? String((error as { message?: unknown }).message || '')
         : '';
-  return {
-    code,
-    rawMessage,
-    combined: `${code} ${rawMessage}`.toLowerCase(),
-  };
-}
-
-export function formatFirebaseEmailAuthError(
-  error: unknown,
-  action: 'login' | 'signup' | 'reset' = 'login'
-): string {
-  const { combined, rawMessage } = extractFirebaseErrorParts(error);
-
-  if (
-    combined.includes('auth/invalid-credential') ||
-    combined.includes('auth/wrong-password') ||
-    combined.includes('auth/user-not-found') ||
-    combined.includes('auth/invalid-login-credentials')
-  ) {
-    return 'Invalid email or password.';
-  }
-  if (combined.includes('auth/email-already-in-use')) {
-    return 'An account with this email already exists. Switch to Sign In instead.';
-  }
-  if (combined.includes('auth/invalid-email')) {
-    return 'Please enter a valid email address.';
-  }
-  if (combined.includes('auth/weak-password')) {
-    return 'Password is too weak. Please use at least 6 characters.';
-  }
-  if (combined.includes('auth/user-disabled')) {
-    return 'This account has been disabled. Please contact support.';
-  }
-  if (combined.includes('auth/too-many-requests')) {
-    return 'Too many failed attempts. Please wait a moment and try again.';
-  }
-  if (combined.includes('auth/operation-not-allowed')) {
-    return 'Email/Password sign-in is not enabled in Firebase Console yet. Enable Email/Password under Authentication → Sign-in method.';
-  }
-  if (
-    combined.includes('auth/invalid-api-key') ||
-    combined.includes('auth/api-key-not-valid')
-  ) {
-    return 'Firebase web API key configuration is invalid. Check your firebaseConfig values.';
-  }
-  if (combined.includes('auth/network-request-failed')) {
-    return 'Network error while connecting to Firebase Authentication. Check your connection and try again.';
-  }
-
-  if (rawMessage.trim()) {
-    return rawMessage.trim();
-  }
-
-  if (action === 'signup') {
-    return 'Could not create your account. Please try again.';
-  }
-  if (action === 'reset') {
-    return 'Could not send password reset email. Please try again.';
-  }
-  return 'Unable to sign in right now. Please try again.';
-}
-
-export function formatFirebaseGoogleError(error: unknown, hostname?: string): string {
-  const { combined, rawMessage } = extractFirebaseErrorParts(error);
+  const combined = `${code} ${rawMessage}`.toLowerCase();
 
   if (combined.includes('auth/popup-closed-by-user')) {
     return 'Google sign-in popup was closed before completing.';

@@ -21,67 +21,15 @@ create table if not exists public.profiles (
   email text check (email is null or char_length(email) <= 254),
   phone text check (phone is null or char_length(phone) <= 20),
   display_name text check (display_name is null or char_length(display_name) <= 120),
-  username text check (
-    username is null
-    or (
-      username = lower(username)
-      and username ~ '^[a-z0-9_]{3,30}$'
-    )
-  ),
   auth_provider text not null default 'supabase-otp' check (char_length(trim(auth_provider)) between 1 and 64),
   seeded boolean not null default false,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
 
-alter table public.profiles
-  add column if not exists username text;
-
-do $$
-begin
-  if not exists (
-    select 1
-    from pg_constraint
-    where conname = 'profiles_username_format_check'
-      and conrelid = 'public.profiles'::regclass
-  ) then
-    alter table public.profiles
-      add constraint profiles_username_format_check
-      check (
-        username is null
-        or (
-          username = lower(username)
-          and username ~ '^[a-z0-9_]{3,30}$'
-        )
-      );
-  end if;
-end $$;
-
 create index if not exists profiles_email_lower_idx
   on public.profiles (lower(email))
   where email is not null;
-
-create unique index if not exists profiles_username_lower_unique_idx
-  on public.profiles (lower(username))
-  where username is not null;
-
-create or replace function public.normalize_profile_username()
-returns trigger
-language plpgsql
-set search_path = public
-as $$
-begin
-  if new.username is not null then
-    new.username = nullif(lower(trim(new.username)), '');
-  end if;
-  return new;
-end;
-$$;
-
-drop trigger if exists profiles_normalize_username on public.profiles;
-create trigger profiles_normalize_username
-  before insert or update on public.profiles
-  for each row execute function public.normalize_profile_username();
 
 drop trigger if exists profiles_set_updated_at on public.profiles;
 create trigger profiles_set_updated_at
@@ -95,15 +43,8 @@ language plpgsql
 security definer
 set search_path = public
 as $$
-declare
-  normalized_username text;
 begin
-  normalized_username := nullif(
-    lower(trim(coalesce(new.raw_user_meta_data ->> 'username', ''))),
-    ''
-  );
-
-  insert into public.profiles (id, email, phone, display_name, username, auth_provider)
+  insert into public.profiles (id, email, phone, display_name, auth_provider)
   values (
     new.id,
     new.email,
@@ -111,19 +52,13 @@ begin
     coalesce(
       nullif(trim(new.raw_user_meta_data ->> 'full_name'), ''),
       nullif(trim(new.raw_user_meta_data ->> 'name'), ''),
-      normalized_username,
       nullif(split_part(coalesce(new.email, ''), '@', 1), ''),
       new.phone,
       'Shift Member'
     ),
-    normalized_username,
     coalesce(new.raw_app_meta_data ->> 'provider', 'supabase-otp')
   )
-  on conflict (id) do update
-    set email = coalesce(excluded.email, public.profiles.email),
-        phone = coalesce(excluded.phone, public.profiles.phone),
-        username = coalesce(public.profiles.username, excluded.username),
-        updated_at = now();
+  on conflict (id) do nothing;
   return new;
 end;
 $$;

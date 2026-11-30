@@ -176,49 +176,6 @@ export function maskEmailTarget(email: string): string {
   return `${visible}@${domain}`;
 }
 
-export const USERNAME_PATTERN = /^[a-z0-9_]{3,30}$/;
-export const GENERIC_LOGIN_ERROR = 'Invalid email, username, or password.';
-
-export function normalizeUsername(rawInput: string): string {
-  return (rawInput || '').trim().toLowerCase();
-}
-
-export function validateUsername(rawInput: string): string {
-  const normalized = normalizeUsername(rawInput);
-  if (!normalized) {
-    throw new Error('Please choose a username.');
-  }
-  if (normalized.includes('@')) {
-    throw new Error('Username cannot contain "@". Use letters, numbers, or underscores.');
-  }
-  if (!USERNAME_PATTERN.test(normalized)) {
-    throw new Error(
-      'Username must be 3–30 characters using only lowercase letters, numbers, and underscores.'
-    );
-  }
-  return normalized;
-}
-
-export type LoginIdentifier =
-  | { type: 'email'; email: string }
-  | { type: 'username'; username: string };
-
-export function classifyLoginIdentifier(rawInput: string): LoginIdentifier {
-  const trimmed = (rawInput || '').trim();
-  if (!trimmed) {
-    throw new Error('Please enter your email address or username.');
-  }
-  if (trimmed.includes('@')) {
-    const { email } = parseEmailOtpTarget(trimmed);
-    return { type: 'email', email };
-  }
-  const username = normalizeUsername(trimmed);
-  if (!USERNAME_PATTERN.test(username)) {
-    throw new Error(GENERIC_LOGIN_ERROR);
-  }
-  return { type: 'username', username };
-}
-
 export function parseEmailOtpTarget(rawInput: string): ParsedEmailTarget {
   const email = (rawInput || '').trim().toLowerCase();
   if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
@@ -231,128 +188,9 @@ export function parseEmailOtpTarget(rawInput: string): ParsedEmailTarget {
   };
 }
 
-export const MIN_RESET_PASSWORD_LENGTH = 8;
-export const PASSWORD_RESET_PENDING_KEY = 'shift_password_reset_pending_v1';
-export const PASSWORD_RESET_TTL_MS = 30 * 60 * 1000;
-
-export interface PasswordResetPendingState {
-  email: string;
-  userId: string | null;
-  startedAt: number;
-}
-
-export function validateNewPassword(
-  password: string,
-  confirmPassword: string
-): string {
-  if (!password || password.length < MIN_RESET_PASSWORD_LENGTH) {
-    throw new Error(
-      `New password must be at least ${MIN_RESET_PASSWORD_LENGTH} characters.`
-    );
-  }
-  if (password !== confirmPassword) {
-    throw new Error('Passwords do not match. Please enter the same password in both fields.');
-  }
-  return password;
-}
-
-export function readPasswordResetPendingState(
-  storage?: Pick<Storage, 'getItem' | 'removeItem'> | null
-): PasswordResetPendingState | null {
-  const targetStorage =
-    storage !== undefined
-      ? storage
-      : typeof window !== 'undefined'
-        ? window.localStorage
-        : null;
-  if (!targetStorage) return null;
-  try {
-    const raw = targetStorage.getItem(PASSWORD_RESET_PENDING_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<PasswordResetPendingState>;
-    if (
-      typeof parsed.email !== 'string' ||
-      !parsed.email.trim() ||
-      typeof parsed.startedAt !== 'number'
-    ) {
-      targetStorage.removeItem(PASSWORD_RESET_PENDING_KEY);
-      return null;
-    }
-    if (Date.now() - parsed.startedAt > PASSWORD_RESET_TTL_MS) {
-      targetStorage.removeItem(PASSWORD_RESET_PENDING_KEY);
-      return null;
-    }
-    return {
-      email: parsed.email.trim().toLowerCase(),
-      userId: typeof parsed.userId === 'string' && parsed.userId ? parsed.userId : null,
-      startedAt: parsed.startedAt,
-    };
-  } catch {
-    return null;
-  }
-}
-
-export function writePasswordResetPendingState(
-  state: PasswordResetPendingState,
-  storage?: Pick<Storage, 'setItem'> | null
-): void {
-  const targetStorage =
-    storage !== undefined
-      ? storage
-      : typeof window !== 'undefined'
-        ? window.localStorage
-        : null;
-  if (!targetStorage) return;
-  try {
-    targetStorage.setItem(
-      PASSWORD_RESET_PENDING_KEY,
-      JSON.stringify({
-        email: state.email.trim().toLowerCase(),
-        userId: state.userId || null,
-        startedAt: state.startedAt,
-      })
-    );
-  } catch {
-    // Ignore storage quota / privacy mode errors
-  }
-}
-
-export function clearPasswordResetPendingState(
-  storage?: Pick<Storage, 'removeItem'> | null
-): void {
-  const targetStorage =
-    storage !== undefined
-      ? storage
-      : typeof window !== 'undefined'
-        ? window.localStorage
-        : null;
-  if (!targetStorage) return;
-  try {
-    targetStorage.removeItem(PASSWORD_RESET_PENDING_KEY);
-  } catch {
-    // Ignore storage errors
-  }
-}
-
-export function isPasswordResetStateMatchingUser(
-  pending: PasswordResetPendingState | null,
-  user: { id: string; email: string | null }
-): boolean {
-  if (!pending) return false;
-  if (pending.userId && pending.userId === user.id) return true;
-  if (
-    !pending.userId &&
-    user.email &&
-    pending.email.trim().toLowerCase() === user.email.trim().toLowerCase()
-  ) {
-    return true;
-  }
-  return false;
-}
-
 export function formatSupabaseOtpError(
   error: unknown,
-  action: 'send' | 'verify' | 'login' | 'signup' | 'update-password'
+  action: 'send' | 'verify' | 'login' | 'signup'
 ): string {
   const rawMessage =
     error instanceof Error
@@ -370,50 +208,22 @@ export function formatSupabaseOtpError(
     return 'Supabase is not configured yet. Add VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY (or VITE_SUPABASE_ANON_KEY) to your environment variables and redeploy.';
   }
   if (lower.includes('invalid api key') || lower.includes('invalid jwt')) {
-    if (action === 'update-password') {
-      return 'Your verification session expired. Please request a new verification code.';
-    }
     return 'Supabase rejected the API key. Check your VITE_SUPABASE_PUBLISHABLE_KEY or VITE_SUPABASE_ANON_KEY.';
   }
   if (
     lower.includes('invalid login credentials') ||
     lower.includes('invalid_credentials')
   ) {
-    return GENERIC_LOGIN_ERROR;
-  }
-  if (
-    lower.includes('profiles_username_lower_unique_idx') ||
-    (lower.includes('duplicate key') && lower.includes('username')) ||
-    lower.includes('username_already_taken') ||
-    (action === 'signup' && lower.includes('database error saving new user'))
-  ) {
-    return 'That username is already taken. Please choose a different username.';
-  }
-  if (
-    action === 'signup' &&
-    (lower.includes('user already registered') ||
-      lower.includes('already been registered'))
-  ) {
-    return 'An account with this email already exists. Try signing in instead.';
+    return 'Invalid email or password.';
   }
   if (lower.includes('email not confirmed')) {
     return 'Please confirm your email address before signing in.';
   }
-  if (
-    action === 'send' &&
-    (lower.includes('signups not allowed') ||
-      lower.includes('otp_disabled') ||
-      lower.includes('user not found') ||
-      lower.includes('signup_disabled'))
-  ) {
-    // Neutral message: never expose raw backend error or confirm/deny account existence
-    return 'Unable to send a verification code right now. Please check your email address and try again.';
+  if (lower.includes('signups not allowed for otp')) {
+    return 'No registered account found for this email. Switch to Sign Up to create one.';
   }
   if (lower.includes('email logins are disabled') || lower.includes('signups not allowed')) {
     return 'Email sign-in is disabled in your Supabase project. Enable Email authentication in Supabase Dashboard → Authentication → Providers.';
-  }
-  if (lower.includes('captcha')) {
-    return 'Security verification failed. Please complete the CAPTCHA challenge and try again.';
   }
   if (
     lower.includes('rate limit') ||
@@ -430,40 +240,19 @@ export function formatSupabaseOtpError(
   ) {
     return 'This 6-digit code is invalid or expired. Please check the code or click Resend code.';
   }
-  if (action === 'update-password') {
-    if (
-      lower.includes('same_password') ||
-      lower.includes('different from the old password') ||
-      lower.includes('should be different')
-    ) {
-      return 'Your new password must be different from your current password.';
-    }
-    if (lower.includes('weak_password') || lower.includes('password should be at least')) {
-      return `Please choose a stronger password with at least ${MIN_RESET_PASSWORD_LENGTH} characters.`;
-    }
-    if (
-      lower.includes('session_not_found') ||
-      lower.includes('auth session missing') ||
-      lower.includes('not authenticated')
-    ) {
-      return 'Your verification session expired. Please request a new verification code.';
-    }
-  }
   if (lower.includes('failed to fetch') || lower.includes('network')) {
     return 'Could not reach Supabase. Check your VITE_SUPABASE_URL and network connection.';
   }
 
+  if (rawMessage.trim()) {
+    return rawMessage.trim();
+  }
+
   if (action === 'send') {
-    return 'Unable to send a verification code right now. Please check your email address and try again.';
+    return 'Could not send the 6-digit code. Please try again.';
   }
   if (action === 'verify') {
     return 'Verification failed. Please check the 6-digit code and try again.';
-  }
-  if (action === 'update-password') {
-    return 'Could not update your password right now. Please try again.';
-  }
-  if (rawMessage.trim()) {
-    return rawMessage.trim();
   }
   if (action === 'signup') {
     return 'Could not create your account. Please try again.';
