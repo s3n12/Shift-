@@ -23,9 +23,7 @@ import {
 import { COUNTRY_DIAL_CODES } from '../lib/phone-utils.ts';
 import {
   sendSupabaseEmailOtp,
-  signUpWithSupabasePassword,
   verifySupabaseEmailOtp,
-  verifySupabasePasswordCredentials,
 } from '../lib/supabase.ts';
 import { supabaseStore } from '../lib/supabase-store.ts';
 import { useAuth } from '../context/AuthContext.tsx';
@@ -39,6 +37,8 @@ const PHONE_RECAPTCHA_ID = 'shift-phone-recaptcha';
 
 export function LoginPage() {
   const {
+    loginWithEmail,
+    registerWithEmail,
     loginWithGoogle,
     completeFirebaseUserLogin,
     completeEmailOtpLogin,
@@ -182,66 +182,27 @@ export function LoginPage() {
           throw new Error('Please enter your password (at least 6 characters).');
         }
 
-        if (!loginOtpVisible || !loginPasswordVerified) {
-          // Step 1: Validate email + password strictly server-side through Supabase Auth first.
-          // Wrong passwords, random passwords, and unregistered accounts are rejected immediately.
-          await verifySupabasePasswordCredentials({
-            email: cleanEmail,
-            password,
-          });
-
-          // Password verified server-side; now reveal the 6-digit OTP box and send OTP
-          setLoginPasswordVerified(true);
-          setLoginOtpVisible(true);
-          setLoginOtpInput('');
-          setLoginOtpSentNotice(null);
-          setBusy(false);
-          await requestLoginEmailOtp(cleanEmail, false, true);
-          return;
-        }
-
-        const cleanCode = loginOtpInput.trim();
-        if (!/^\d{6}$/.test(cleanCode)) {
-          throw new Error('Please enter the 6-digit OTP sent to your email.');
-        }
-
-        // Step 2: Verify the 6-digit OTP strictly via Supabase Auth before starting the session
-        const verified = await verifySupabaseEmailOtp({
-          email: otpEmail || cleanEmail,
-          token: cleanCode,
-          type: 'email',
-        });
-        const synced = await supabaseStore.syncSupabaseUser(
-          verified.user,
-          'supabase-password-otp'
-        );
-        await completeEmailOtpLogin(synced.token, synced.user);
+        // Authenticate strictly via Firebase Email/Password Auth
+        await loginWithEmail(cleanEmail, password);
         redirectToDashboard();
         return;
       }
 
       if (authMode === 'signup') {
-        const signupRes = await signUpWithSupabasePassword({
-          email: email.trim(),
-          password,
-          displayName: displayName.trim() || undefined,
-        });
-        if (signupRes.needsEmailConfirmation) {
-          setAuthMode('otp');
-          setOtpVerifyType('signup');
-          setOtpEmail(signupRes.target.email);
-          setMaskedTarget(signupRes.target.maskedEmail);
-          setOtpInput('');
-          setResentNotice(false);
-          setResendCooldown(OTP_RESEND_COOLDOWN_SECONDS);
-          setOtpStep('verify');
-          return;
+        const cleanEmail = email.trim();
+        if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+          throw new Error('Please enter a valid email address.');
         }
-        const synced = await supabaseStore.syncSupabaseUser(
-          signupRes.user,
-          'supabase-password'
+        if (!password || password.length < 6) {
+          throw new Error('Password must be at least 6 characters.');
+        }
+
+        // Register strictly via Firebase Email/Password Auth
+        await registerWithEmail(
+          cleanEmail,
+          password,
+          displayName.trim() || undefined
         );
-        await completeEmailOtpLogin(synced.token, synced.user);
         redirectToDashboard();
         return;
       }

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  formatFirebaseEmailAuthError,
   formatFirebaseGoogleError,
   resolveFirebaseWebConfig,
 } from './firebase-auth-errors.ts';
@@ -23,6 +24,7 @@ test('resolveFirebaseWebConfig prefers VITE_FIREBASE env overrides and falls bac
     'ai-studio-shift-1c77ffce-aad2-4e03-a84a-dfb2e7492123'
   );
 
+  // Switching to a custom project defaults Firestore DB to (default) unless explicitly specified
   const resolvedOverride = resolveFirebaseWebConfig(
     {
       apiKey: 'default',
@@ -37,9 +39,33 @@ test('resolveFirebaseWebConfig prefers VITE_FIREBASE env overrides and falls bac
   assert.equal(resolvedOverride.projectId, 'custom-project');
   assert.equal(resolvedOverride.apiKey, 'fallback-key');
   assert.equal(resolvedOverride.appId, '1:278311230007:web:abc');
+  assert.equal(resolvedOverride.firestoreDatabaseId, '(default)');
+});
+
+test('formatFirebaseEmailAuthError maps Firebase Email/Password error codes cleanly', () => {
   assert.equal(
-    resolvedOverride.firestoreDatabaseId,
-    'ai-studio-shift-1c77ffce-aad2-4e03-a84a-dfb2e7492123'
+    formatFirebaseEmailAuthError({ code: 'auth/invalid-credential' }, 'login'),
+    'Invalid email or password.'
+  );
+  assert.equal(
+    formatFirebaseEmailAuthError({ code: 'auth/wrong-password' }, 'login'),
+    'Invalid email or password.'
+  );
+  assert.equal(
+    formatFirebaseEmailAuthError({ code: 'auth/user-not-found' }, 'login'),
+    'Invalid email or password.'
+  );
+  assert.match(
+    formatFirebaseEmailAuthError({ code: 'auth/email-already-in-use' }, 'signup'),
+    /already exists/i
+  );
+  assert.match(
+    formatFirebaseEmailAuthError({ code: 'auth/weak-password' }, 'signup'),
+    /at least 6 characters/i
+  );
+  assert.match(
+    formatFirebaseEmailAuthError({ code: 'auth/operation-not-allowed' }, 'login'),
+    /Authentication → Sign-in method/i
   );
 });
 

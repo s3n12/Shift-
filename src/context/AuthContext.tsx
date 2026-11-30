@@ -14,8 +14,16 @@ import {
   signOut,
   type User,
 } from 'firebase/auth';
-import { auth, googleAuthProvider } from '../lib/firebase.ts';
+import {
+  auth,
+  firebaseAuthPersistenceReady,
+  googleAuthProvider,
+} from '../lib/firebase.ts';
 import { formatFirebaseGoogleError } from '../lib/firebase-auth-errors.ts';
+import {
+  signInWithFirebaseEmail,
+  signUpWithFirebaseEmail,
+} from '../lib/firebase-email-auth.ts';
 import { FIRESTORE_SESSION_TOKEN, firestoreStore } from '../lib/firestore-store.ts';
 import { api } from '../lib/api.ts';
 import {
@@ -27,7 +35,7 @@ import {
 import { SUPABASE_SESSION_TOKEN, supabaseStore } from '../lib/supabase-store.ts';
 import type { UserProfile } from '../types.ts';
 
-type ActiveAuthProvider = 'firebase' | 'supabase' | null;
+export type ActiveAuthProvider = 'firebase' | 'supabase' | null;
 
 const LEGACY_STANDALONE_STORAGE_KEY = 'shift_standalone_db_v1';
 
@@ -42,10 +50,17 @@ function clearLegacyStandaloneStorage() {
 
 interface AuthContextValue {
   user: UserProfile | null;
+  authProvider: ActiveAuthProvider;
   loading: boolean;
   authError: string | null;
   clearAuthError: () => void;
   getToken: () => Promise<string | null>;
+  loginWithEmail: (email: string, password: string) => Promise<void>;
+  registerWithEmail: (
+    email: string,
+    password: string,
+    displayName?: string
+  ) => Promise<{ verificationEmailSent: boolean }>;
   loginWithGoogle: () => Promise<void>;
   completeFirebaseUserLogin: (fbUser: User) => Promise<void>;
   completeEmailOtpLogin: (token: string, profile: UserProfile) => Promise<void>;
@@ -56,6 +71,7 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<UserProfile | null>(null);
+  const [authProvider, setAuthProvider] = useState<ActiveAuthProvider>(null);
   const [loading, setLoading] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
   const tokenRef = useRef<string | null>(null);
@@ -77,6 +93,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const res = await firestoreStore.syncFirebaseUser(fbUser);
       tokenRef.current = res.token || FIRESTORE_SESSION_TOKEN;
       activeProviderRef.current = 'firebase';
+      setAuthProvider('firebase');
       setUser(res.user);
     })().finally(() => {
       firebaseSyncInFlightRef.current.delete(fbUser.uid);
@@ -87,7 +104,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const syncSupabaseSessionUser = useCallback(
-    async (sbUser: SupabaseAuthUser, authProvider = 'supabase-otp') => {
+    async (sbUser: SupabaseAuthUser, providerLabel = 'supabase-otp') => {
       const existingPromise = supabaseSyncInFlightRef.current.get(sbUser.id);
       if (existingPromise) {
         return existingPromise;
@@ -99,9 +116,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (auth.currentUser) {
           await signOut(auth).catch(() => {});
         }
-        const synced = await supabaseStore.syncSupabaseUser(sbUser, authProvider);
+        const synced = await supabaseStore.syncSupabaseUser(sbUser, providerLabel);
         tokenRef.current = synced.token || SUPABASE_SESSION_TOKEN;
         activeProviderRef.current = 'supabase';
+        setAuthProvider('supabase');
         setUser(synced.user);
       })().finally(() => {
         supabaseSyncInFlightRef.current.delete(sbUser.id);
@@ -118,7 +136,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     clearLegacyStandaloneStorage();
 
     // Resolve any pending Firebase OAuth redirect result cleanly without blocking initial load
-    void getRedirectResult(auth)
+    void firebaseAuthPersistenceReady
+      .then(() => getRedirectResult(auth))
       .then(async (redirectResult) => {
         if (!active || !redirectResult?.user) return;
         await syncFirebaseUser(redirectResult.user);
@@ -158,6 +177,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (!active) return;
         activeProviderRef.current = null;
         tokenRef.current = null;
+        setAuthProvider(null);
         setUser(null);
         setLoading(false);
         return;
@@ -171,6 +191,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (active) {
           activeProviderRef.current = null;
           tokenRef.current = null;
+          setAuthProvider(null);
           setAuthError('Unable to sign in right now. Please try again.');
           setUser(null);
         }
@@ -187,6 +208,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (event === 'SIGNED_OUT' && activeProviderRef.current === 'supabase') {
           activeProviderRef.current = null;
           tokenRef.current = null;
+          setAuthProvider(null);
           setUser(null);
         }
         return;
@@ -204,6 +226,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           if (active && activeProviderRef.current === 'supabase') {
             activeProviderRef.current = null;
             tokenRef.current = null;
+            setAuthProvider(null);
             setUser(null);
           }
           return;
@@ -262,11 +285,35 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return null;
   }, []);
 
+  const loginWithEmail = useCallback(
+    async (email: string, password: string) => {
+      setAuthError(null);
+      const fbUser = await signInWithFirebaseEmail({ email, password });
+      await syncFirebaseUser(fbUser);
+    },
+    [syncFirebaseUser]
+  );
+
+  const registerWithEmail = useCallback(
+    async (email: string, password: string, displayName?: string) => {
+      setAuthError(null);
+      const result = await signUpWithFirebaseEmail({
+        email,
+        password,
+        displayName,
+      });
+      await syncFirebaseUser(result.user);
+      return { verificationEmailSent: result.verificationEmailSent };
+    },
+    [syncFirebaseUser]
+  );
+
   const loginWithGoogle = useCallback(async () => {
     if (googleSignInLockRef.current) return;
     googleSignInLockRef.current = true;
     setAuthError(null);
     try {
+      await firebaseAuthPersistenceReady;
       const result = await signInWithPopup(auth, googleAuthProvider);
       await syncFirebaseUser(result.user);
     } catch (err: unknown) {
@@ -297,6 +344,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         await signOut(auth).catch(() => {});
       }
       tokenRef.current = SUPABASE_SESSION_TOKEN;
+      setAuthProvider('supabase');
       setAuthError(null);
       setUser(profile);
     },
@@ -306,6 +354,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const logout = useCallback(async () => {
     activeProviderRef.current = null;
     tokenRef.current = null;
+    setAuthProvider(null);
     setUser(null);
     setAuthError(null);
     clearLegacyStandaloneStorage();
@@ -323,10 +372,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     <AuthContext.Provider
       value={{
         user,
+        authProvider,
         loading,
         authError,
         clearAuthError,
         getToken,
+        loginWithEmail,
+        registerWithEmail,
         loginWithGoogle,
         completeFirebaseUserLogin,
         completeEmailOtpLogin,

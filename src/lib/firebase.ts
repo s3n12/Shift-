@@ -7,42 +7,32 @@ import {
   setPersistence,
 } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
-import firebaseConfig from '../../firebase-applet-config.json';
-import { resolveFirebaseWebConfig } from './firebase-auth-errors.ts';
+import { getResolvedFirebaseConfig } from './firebase-config.ts';
 
-const resolvedFirebaseConfig = resolveFirebaseWebConfig(
-  {
-    apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
-    authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
-    projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID,
-    appId: import.meta.env.VITE_FIREBASE_APP_ID,
-    firestoreDatabaseId: import.meta.env.VITE_FIREBASE_FIRESTORE_DATABASE_ID,
-    storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET,
-    messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
-  },
-  firebaseConfig
-);
+export const resolvedFirebaseConfig = getResolvedFirebaseConfig();
 
-const app = getApps().length
+export const app = getApps().length
   ? getApps()[0]
   : initializeApp({
       apiKey: resolvedFirebaseConfig.apiKey,
       authDomain: resolvedFirebaseConfig.authDomain,
       projectId: resolvedFirebaseConfig.projectId,
       appId: resolvedFirebaseConfig.appId,
-      storageBucket: resolvedFirebaseConfig.storageBucket,
-      messagingSenderId: resolvedFirebaseConfig.messagingSenderId,
+      storageBucket: resolvedFirebaseConfig.storageBucket || undefined,
+      messagingSenderId: resolvedFirebaseConfig.messagingSenderId || undefined,
+      measurementId: resolvedFirebaseConfig.measurementId || undefined,
     });
 
 export const db = getFirestore(app, resolvedFirebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 auth.useDeviceLanguage();
 
-if (typeof window !== 'undefined') {
-  void setPersistence(auth, browserLocalPersistence).catch(() =>
-    setPersistence(auth, browserSessionPersistence).catch(() => {})
-  );
-}
+export const firebaseAuthPersistenceReady: Promise<void> =
+  typeof window !== 'undefined'
+    ? setPersistence(auth, browserLocalPersistence).catch(() =>
+        setPersistence(auth, browserSessionPersistence).catch(() => {})
+      )
+    : Promise.resolve();
 
 export const googleAuthProvider = new GoogleAuthProvider();
 googleAuthProvider.addScope('email');

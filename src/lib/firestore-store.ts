@@ -285,10 +285,18 @@ async function seedStarterData(uid: string) {
 export const firestoreStore = {
   async syncFirebaseUser(fbUser: User): Promise<{ user: UserProfile; token: string }> {
     const uid = fbUser.uid;
+    const providerIds = fbUser.providerData.map((p) => p.providerId);
+    const isGoogleProvider = providerIds.includes('google.com');
     const isPhoneProvider =
-      Boolean(fbUser.phoneNumber) &&
-      !fbUser.providerData.some((p) => p.providerId === 'google.com');
-    const authProvider: 'google' | 'phone' = isPhoneProvider ? 'phone' : 'google';
+      Boolean(fbUser.phoneNumber) && !isGoogleProvider;
+    const isPasswordProvider =
+      providerIds.includes('password') && !isGoogleProvider && !isPhoneProvider;
+    const authProvider: 'google' | 'phone' | 'email-password' = isPhoneProvider
+      ? 'phone'
+      : isPasswordProvider
+        ? 'email-password'
+        : 'google';
+
     const phone = fbUser.phoneNumber ? clampString(fbUser.phoneNumber, 20) : null;
     const email = fbUser.email
       ? clampString(fbUser.email.toLowerCase(), 254)
@@ -303,6 +311,15 @@ export const firestoreStore = {
       120
     );
 
+    const baseProfile: UserProfile = {
+      id: 1,
+      uid,
+      email,
+      phone,
+      displayName,
+      authProvider,
+    };
+
     const userPath = `users/${uid}`;
     const userRef = doc(db, 'users', uid);
 
@@ -310,6 +327,12 @@ export const firestoreStore = {
     try {
       existingSnap = await getDoc(userRef);
     } catch (error) {
+      if (isPasswordProvider && !fbUser.emailVerified) {
+        return {
+          token: FIRESTORE_SESSION_TOKEN,
+          user: baseProfile,
+        };
+      }
       handleFirestoreError(error, OperationType.GET, userPath);
     }
 
@@ -325,6 +348,12 @@ export const firestoreStore = {
           updatedAt: serverTimestamp(),
         });
       } catch (error) {
+        if (isPasswordProvider && !fbUser.emailVerified) {
+          return {
+            token: FIRESTORE_SESSION_TOKEN,
+            user: baseProfile,
+          };
+        }
         handleFirestoreError(error, OperationType.CREATE, userPath);
       }
       await seedStarterData(uid);
@@ -350,14 +379,7 @@ export const firestoreStore = {
 
     return {
       token: FIRESTORE_SESSION_TOKEN,
-      user: {
-        id: 1,
-        uid,
-        email,
-        phone,
-        displayName,
-        authProvider,
-      },
+      user: baseProfile,
     };
   },
 
